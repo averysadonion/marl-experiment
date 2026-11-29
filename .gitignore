@@ -221,3 +221,9 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Local experiment environment and generated artifacts
+.DS_Store
+/.upstream/
+/runs/*
+!/runs/README.md

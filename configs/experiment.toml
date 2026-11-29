@@ -1,0 +1,24 @@
+# Planning record. The environment smoke check reads configs/lbf.toml.
+[experiment]
+methods = ["iql", "vdn", "qmix"]
+conditions = ["full", "reduced"]
+training_seeds_per_condition = 5 # 30 planned runs across methods and conditions.
+
+[training]
+# Confirm the shared parameter-sharing setting, comparable networks, matched
+# interaction budget, equal tuning allowance, and exact seeds during the pilot.
+# Record the state input EPyMARL supplies to QMIX in each visibility condition.
+
+[evaluation]
+greedy = true
+use_shared_held_out_episode_seeds = true
+primary_metric = "fraction_of_items_collected"
+secondary_metrics = [
+    "full_task_success_rate",
+    "evaluation_performance_by_training_interactions",
+    "variation_across_training_seeds",
+    "training_wall_time",
+]
+# Confirm the held-out seed list and evaluation schedule during the pilot.
+# Count actual food items at reset and episode end to measure collection and
+# identify full-task success, since reaching the time limit also ends an episode.

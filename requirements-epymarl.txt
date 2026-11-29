@@ -1,0 +1,4 @@
+-r requirements.txt
+# Required to import EPyMARL's envs package at the pinned revision.
+torch==2.8.0
+smaclite @ git+https://github.com/uoe-agents/smaclite.git@0d6abbea1334011984ae4704a0ef7a33c36057d6
