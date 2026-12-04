@@ -1,0 +1,421 @@
+diff --git a/src/main.py b/src/main.py
+index 12e99bf..d2af4e9 100644
+--- a/src/main.py
++++ b/src/main.py
+@@ -5,6 +5,7 @@ except:
+     # from python 3.10
+     from collections.abc import Mapping
+ from copy import deepcopy
++import json
+ import os
+ from os.path import dirname, abspath
+ import sys
+@@ -31,6 +32,32 @@ ex.captured_out_filter = apply_backspaces_and_linefeeds
+ results_path = os.path.join(dirname(dirname(abspath(__file__))), "results")
+ # results_path = "/home/ubuntu/data"
+ 
++# 03-launcher step 4: study-specific Sacred config keys.
++STUDY_CONFIG_DEFAULTS = {
++    "study_mode": False,
++    "study_resolve_only": False,
++    "study_method": None,
++    "study_phase": None,
++    "study_run_dir": None,
++    "study_use_fingerprint": False,
++    "study_checkpoint_interval": 10000,
++    "study_eval_layout_seeds": [],
++    "study_fingerprint_horizon": 1000000,
++    "study_resolved_config_path": None,
++    "study_runtime_stats_path": None,
++}
++
++
++def _write_json_atomic(path, payload):
++    parent = os.path.dirname(path)
++    if parent:
++        os.makedirs(parent, exist_ok=True)
++    tmp_path = f"{path}.tmp.{os.getpid()}"
++    with open(tmp_path, "w", encoding="utf-8") as f:
++        json.dump(payload, f, indent=2, sort_keys=True)
++        f.write("\n")
++    os.replace(tmp_path, path)
++
+ 
+ @ex.main
+ def my_main(_run, _config, _log):
+@@ -40,10 +67,28 @@ def my_main(_run, _config, _log):
+     th.manual_seed(config["seed"])
+     config["env_args"]["seed"] = config["seed"]
+ 
++    # 03-launcher step 4: expose the resolved Sacred config before training starts.
++    if config.get("study_resolved_config_path"):
++        _write_json_atomic(config["study_resolved_config_path"], config)
++
+     # run the framework
+     run(_run, config, _log)
+ 
+ 
++def _get_study_config(params, arg_name="--study-config"):
++    config_path = None
++    for _i, _v in enumerate(params):
++        if _v.split("=")[0] == arg_name:
++            config_path = _v.split("=", 1)[1]
++            del params[_i]
++            break
++
++    if config_path is not None:
++        with open(config_path, "r", encoding="utf-8") as f:
++            return json.load(f)
++    return None
++
++
+ def _get_config(params, arg_name, subfolder):
+     config_name = None
+     for _i, _v in enumerate(params):
+@@ -107,6 +152,12 @@ if __name__ == "__main__":
+     config_dict = recursive_dict_update(config_dict, env_config)
+     config_dict = recursive_dict_update(config_dict, alg_config)
+ 
++    # 03-launcher steps 2 & 4: register study defaults and apply shared study overrides last.
++    config_dict = recursive_dict_update(config_dict, deepcopy(STUDY_CONFIG_DEFAULTS))
++    study_config = _get_study_config(params)
++    if study_config is not None:
++        config_dict = recursive_dict_update(config_dict, study_config)
++
+     try:
+         map_name = config_dict["env_args"]["map_name"]
+     except:
+@@ -121,14 +172,16 @@ if __name__ == "__main__":
+         elif param.startswith("env_args.key"):
+             map_name = param.split("=")[1]
+ 
+-    # Save to disk by default for sacred
+-    logger.info("Saving to FileStorageObserver in results/sacred.")
+-    file_obs_path = os.path.join(
+-        results_path, f"sacred/{config_dict['name']}/{map_name}"
+-    )
+-
+-    # ex.observers.append(MongoObserver(db_name="marlbench")) #url='172.31.5.187:27017'))
+-    ex.observers.append(FileStorageObserver.create(file_obs_path))
+-    # ex.observers.append(MongoObserver())
++    # Save to disk by default for sacred (directed inside per-run dir for study runs).
++    if not config_dict.get("study_resolve_only"):
++        if config_dict.get("study_mode") and config_dict.get("study_run_dir"):
++            file_obs_path = os.path.join(config_dict["study_run_dir"], "sacred")
++            logger.info("Saving to FileStorageObserver in {}.".format(file_obs_path))
++        else:
++            logger.info("Saving to FileStorageObserver in results/sacred.")
++            file_obs_path = os.path.join(
++                results_path, f"sacred/{config_dict['name']}/{map_name}"
++            )
++        ex.observers.append(FileStorageObserver.create(file_obs_path))
+ 
+     ex.run_commandline(params)
+diff --git a/src/run.py b/src/run.py
+index 41e0a38..43cbdd2 100644
+--- a/src/run.py
++++ b/src/run.py
+@@ -1,4 +1,6 @@
++import copy
+ import datetime
++import json
+ import os
+ from os.path import dirname, abspath
+ import pprint
+@@ -64,7 +66,7 @@ def run(_run, _config, _log):
+     logger.setup_sacred(_run)
+ 
+     # Run and train
+-    run_sequential(args=args, logger=logger)
++    run_sequential(args=args, logger=logger, resolved_config=_config)
+ 
+     # Finish logging
+     logger.finish()
+@@ -95,7 +97,146 @@ def evaluate_sequential(args, runner):
+     runner.close_env()
+ 
+ 
+-def run_sequential(args, logger):
++def _write_json_atomic(path, payload):
++    parent = os.path.dirname(path)
++    if parent:
++        os.makedirs(parent, exist_ok=True)
++    tmp_path = f"{path}.tmp.{os.getpid()}"
++    with open(tmp_path, "w", encoding="utf-8") as f:
++        json.dump(payload, f, indent=2, sort_keys=True)
++        f.write("\n")
++    os.replace(tmp_path, path)
++
++
++def _run_study_training(args, logger, runner, buffer, mac, learner, scheme, groups):
++    """Coordinate step-0, mid-episode, episode-ending checkpoints, and exact budget cutoff (03-launcher step 4)."""
++    from study.evaluate import evaluate_checkpoint
++
++    eval_elapsed = 0.0
++    evaluated_checkpoints = []
++    saved_model_checkpoints = []
++
++    def run_checkpoint(step):
++        nonlocal eval_elapsed
++        # Preserve controller memory and selector epsilon across mid-episode evaluation callbacks.
++        saved_hidden = (
++            mac.hidden_states.detach().clone()
++            if mac.hidden_states is not None
++            else None
++        )
++        saved_epsilon = getattr(mac.action_selector, "epsilon", None)
++        training_epsilon = float(mac.action_selector.schedule.eval(step))
++        eval_settings = {
++            "method": args.study_method or args.name,
++            "training_seed": args.seed,
++            "layout_seeds": list(args.study_eval_layout_seeds),
++            "env_id": args.env_args["key"],
++            "time_limit": args.env_args["time_limit"],
++            "pretrained_wrapper": args.env_args.get("pretrained_wrapper"),
++            "common_reward": args.common_reward,
++            "reward_scalarisation": args.reward_scalarisation,
++            "use_fingerprint": bool(args.study_use_fingerprint),
++            "fingerprint_horizon": args.study_fingerprint_horizon,
++            "epsilon_start": args.epsilon_start,
++            "epsilon_finish": args.epsilon_finish,
++            "epsilon_anneal_time": args.epsilon_anneal_time,
++            "training_epsilon": training_epsilon,
++        }
++
++        eval_start = time.perf_counter()
++        evaluate_checkpoint(
++            mac,
++            copy.deepcopy(scheme),
++            dict(groups),
++            eval_settings,
++            step,
++            args.study_run_dir,
++        )
++        eval_elapsed += time.perf_counter() - eval_start
++
++        if saved_hidden is not None:
++            mac.hidden_states = saved_hidden
++        if saved_epsilon is not None:
++            mac.action_selector.epsilon = saved_epsilon
++        evaluated_checkpoints.append(int(step))
++
++        # Save per-run model checkpoints aligned with evaluated boundaries (03-launcher steps 3-4).
++        if args.save_model and (
++            step == 0
++            or step == args.t_max
++            or (args.save_model_interval > 0 and step % args.save_model_interval == 0)
++        ):
++            save_path = os.path.join(args.study_run_dir, "models", str(step))
++            os.makedirs(save_path, exist_ok=True)
++            logger.console_logger.info("Saving models to {}".format(save_path))
++            learner.save_models(save_path)
++            saved_model_checkpoints.append(int(step))
++
++    checkpoint_interval = int(args.study_checkpoint_interval)
++    next_checkpoint = checkpoint_interval if checkpoint_interval > 0 else None
++
++    def maybe_checkpoint(step):
++        nonlocal next_checkpoint
++        if next_checkpoint is not None and step == next_checkpoint:
++            run_checkpoint(step)
++            next_checkpoint += checkpoint_interval
++
++    episode = 0
++    last_log_T = 0
++    loop_start = time.perf_counter()
++
++    logger.console_logger.info(
++        "Beginning study training for {} timesteps".format(args.t_max)
++    )
++    # Evaluate untrained policy at step 0 before the first training action (03-launcher step 4).
++    run_checkpoint(0)
++
++    while runner.t_env < args.t_max:
++        episode_batch = runner.run(
++            test_mode=False,
++            max_env_steps=args.t_max,
++            on_step_boundary=maybe_checkpoint,
++        )
++        if episode_batch is not None:
++            buffer.insert_episode_batch(episode_batch)
++
++            if buffer.can_sample(args.batch_size):
++                episode_sample = buffer.sample(args.batch_size)
++                max_ep_t = episode_sample.max_t_filled()
++                episode_sample = episode_sample[:, :max_ep_t]
++                if episode_sample.device != args.device:
++                    episode_sample.to(args.device)
++                learner.train(episode_sample, runner.t_env, episode)
++
++            episode += args.batch_size_run
++
++        # Episode-ending boundaries evaluate after the scheduled learner update;
++        # mid-episode budget cutoffs evaluate without creating an artificial terminal update.
++        maybe_checkpoint(runner.t_env)
++
++        if (runner.t_env - last_log_T) >= args.log_interval:
++            logger.log_stat("episode", episode, runner.t_env)
++            logger.print_recent_stats()
++            last_log_T = runner.t_env
++
++    loop_elapsed = time.perf_counter() - loop_start
++    training_elapsed = max(0.0, loop_elapsed - eval_elapsed)
++
++    if getattr(args, "study_runtime_stats_path", None):
++        _write_json_atomic(
++            args.study_runtime_stats_path,
++            {
++                "final_t_env": int(runner.t_env),
++                "episodes_completed": int(episode),
++                "training_elapsed_seconds": training_elapsed,
++                "evaluation_elapsed_seconds": eval_elapsed,
++                "evaluated_checkpoints": evaluated_checkpoints,
++                "saved_model_checkpoints": saved_model_checkpoints,
++            },
++        )
++
++
++def run_sequential(args, logger, resolved_config=None):
+     # Init runner so we can get env info
+     runner = r_REGISTRY[args.runner](args=args, logger=logger)
+ 
+@@ -105,10 +246,18 @@ def run_sequential(args, logger):
+     args.n_actions = env_info["n_actions"]
+     args.state_shape = env_info["state_shape"]
+ 
++    raw_obs_shape = env_info["obs_shape"]
++    # 03-launcher step 4 & 01-fingerprint step 2: widen only local obs by 2 for fingerprinted IQL.
++    obs_shape = (
++        raw_obs_shape + 2
++        if getattr(args, "study_use_fingerprint", False)
++        else raw_obs_shape
++    )
++
+     # Default/Base scheme
+     scheme = {
+         "state": {"vshape": env_info["state_shape"]},
+-        "obs": {"vshape": env_info["obs_shape"], "group": "agents"},
++        "obs": {"vshape": obs_shape, "group": "agents"},
+         "actions": {"vshape": (1,), "group": "agents", "dtype": th.long},
+         "avail_actions": {
+             "vshape": (env_info["n_actions"],),
+@@ -137,6 +286,25 @@ def run_sequential(args, logger):
+     # Setup multiagent controller here
+     mac = mac_REGISTRY[args.mac](buffer.scheme, groups, args)
+ 
++    # 03-launcher steps 3-5: record fully resolved Sacred config and scheme shapes for auditability.
++    if resolved_config is not None and getattr(args, "study_resolved_config_path", None):
++        resolved_payload = copy.deepcopy(resolved_config)
++        resolved_payload["study_resolved_shapes"] = {
++            "n_agents": int(args.n_agents),
++            "n_actions": int(args.n_actions),
++            "episode_limit": int(env_info["episode_limit"]),
++            "raw_obs_shape": int(raw_obs_shape),
++            "obs_shape": int(obs_shape),
++            "state_shape": int(args.state_shape),
++            "mac_input_shape": int(mac._get_input_shape(buffer.scheme)),
++            "device": str(args.device),
++        }
++        _write_json_atomic(args.study_resolved_config_path, resolved_payload)
++
++    if getattr(args, "study_resolve_only", False):
++        runner.close_env()
++        return
++
+     # Give runner the scheme
+     runner.setup(scheme=scheme, groups=groups, preprocess=preprocess, mac=mac)
+ 
+@@ -184,6 +352,12 @@ def run_sequential(args, logger):
+             logger.console_logger.info("Finished Evaluation")
+             return
+ 
++    if getattr(args, "study_mode", False):
++        _run_study_training(args, logger, runner, buffer, mac, learner, scheme, groups)
++        runner.close_env()
++        logger.console_logger.info("Finished Training")
++        return
++
+     # start training
+     episode = 0
+     last_test_T = -args.test_interval - 1
+diff --git a/src/runners/episode_runner.py b/src/runners/episode_runner.py
+index c84af50..79283f3 100644
+--- a/src/runners/episode_runner.py
++++ b/src/runners/episode_runner.py
+@@ -65,10 +65,20 @@ class EpisodeRunner:
+         self.env.reset()
+         self.t = 0
+ 
+-    def run(self, test_mode=False):
++    def _decorate_obs(self, raw_obs, step, test_mode):
++        # 03-launcher step 4 & 01-fingerprint steps 2-3: append collection-time fingerprint only for iql_fp.
++        if not test_mode and getattr(self.args, "study_use_fingerprint", False):
++            from study.fingerprint import append_fingerprint
++
++            training_epsilon = float(self.mac.action_selector.schedule.eval(step))
++            return append_fingerprint(raw_obs, step, training_epsilon)
++        return raw_obs
++
++    def run(self, test_mode=False, max_env_steps=None, on_step_boundary=None):
+         self.reset()
+ 
+         terminated = False
++        study_mode = getattr(self.args, "study_mode", False) and not test_mode
+         if self.args.common_reward:
+             episode_return = 0
+         else:
+@@ -76,18 +86,20 @@ class EpisodeRunner:
+         self.mac.init_hidden(batch_size=self.batch_size)
+ 
+         while not terminated:
++            step_t_env = self.t_env
+             pre_transition_data = {
+                 "state": [self.env.get_state()],
+                 "avail_actions": [self.env.get_avail_actions()],
+-                "obs": [self.env.get_obs()],
++                "obs": [self._decorate_obs(self.env.get_obs(), step_t_env, test_mode)],
+             }
+ 
+             self.batch.update(pre_transition_data, ts=self.t)
+ 
+             # Pass the entire batch of experiences up till now to the agents
+             # Receive the actions for each agent at this timestep in a batch of size 1
++            # 03-launcher step 4: use the same per-step joint clock for scheduled exploration across methods.
+             actions = self.mac.select_actions(
+-                self.batch, t_ep=self.t, t_env=self.t_env, test_mode=test_mode
++                self.batch, t_ep=self.t, t_env=step_t_env, test_mode=test_mode
+             )
+ 
+             _, reward, terminated, truncated, env_info = self.env.step(actions[0])
+@@ -109,10 +121,21 @@ class EpisodeRunner:
+ 
+             self.t += 1
+ 
++            if study_mode:
++                # 03-launcher step 4: count completed joint actions and trigger mid-episode boundaries/cutoff.
++                self.t_env += 1
++                if not terminated:
++                    if max_env_steps is not None and self.t_env >= max_env_steps:
++                        # Stop inside a partial final episode without creating an artificial terminal update.
++                        return None
++                    if on_step_boundary is not None:
++                        on_step_boundary(self.t_env)
++
+         last_data = {
+             "state": [self.env.get_state()],
+             "avail_actions": [self.env.get_avail_actions()],
+-            "obs": [self.env.get_obs()],
++            # Second fingerprint call site uses next-step stage self.t_env (01-fingerprint step 3).
++            "obs": [self._decorate_obs(self.env.get_obs(), self.t_env, test_mode)],
+         }
+         if test_mode and self.args.render:
+             print(f"Episode return: {episode_return}")
+@@ -136,7 +159,7 @@ class EpisodeRunner:
+         cur_stats["n_episodes"] = 1 + cur_stats.get("n_episodes", 0)
+         cur_stats["ep_length"] = self.t + cur_stats.get("ep_length", 0)
+ 
+-        if not test_mode:
++        if not test_mode and not study_mode:
+             self.t_env += self.t
+ 
+         cur_returns.append(episode_return)

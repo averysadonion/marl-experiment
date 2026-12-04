@@ -1,28 +1,109 @@
-# Planning record. The reset/step smoke check also exercises the full-sight variant.
+# Frozen study protocol and shared experiment settings (03-launcher step 1).
 # The production experiment uses only the reduced-sight forced-cooperation task.
 [experiment]
 methods = ["iql", "iql_fp", "vdn", "qmix"]
 conditions = ["reduced"]
 training_seeds_per_condition = 5 # 20 runs with the same seed list for every method.
+fallback_training_seeds_per_condition = 3 # Roadmap fallback (12 balanced runs) if compute requires it.
 
+# Pinned upstream EPyMARL checkout and tracked integration patch (03-launcher step 4).
+[upstream]
+epymarl_dir = ".upstream/epymarl"
+epymarl_commit = "cbc38c09588064eab978501d0f12c2cf58fa7fc2"
+patch_path = "patches/epymarl-study.patch"
+
+# Shared EPyMARL training overrides applied LAST after loading each method preset (03-launcher steps 1-2).
 [training]
 parameter_sharing = true
-# Apply these EPyMARL overrides after loading each method preset.
 agent = "rnn"
 use_rnn = true
+hidden_dim = 64 # Matches the 5k pilots and Papoudakis et al. LBF setup.
+lr = 0.0005 # Matches the 5k pilots and Papoudakis et al. LBF setup.
+action_selector = "epsilon_greedy"
+epsilon_start = 1.0
+epsilon_finish = 0.05
+# Shared exploration schedule in absolute training steps for both 500k and 1M budgets.
+epsilon_anneal_time = 200_000
+evaluation_epsilon = 0.0
+buffer_size = 5000
+batch_size = 32
+target_update_interval_or_tau = 200
+gamma = 0.99
+grad_norm_clip = 10
+double_q = true
+standardise_returns = false
+standardise_rewards = true
+obs_agent_id = true
+obs_last_action = false
+obs_individual_obs = false
+use_cuda = false
+save_model = true
+save_model_interval_env_steps = 10_000
 planned_budget_env_steps = 1_000_000
-# Use the same exploration schedule in absolute training steps for either budget.
-# Freeze training seeds and explicit network width, exploration, replay,
-# optimization, and target settings before the main runs.
 
+# Method-to-EPyMARL preset mapping; iql_fp reuses the iql preset plus fingerprinting (03-launcher step 2).
+[methods.iql]
+epymarl_config = "iql"
+use_fingerprint = false
+
+[methods.iql_fp]
+epymarl_config = "iql"
+use_fingerprint = true
+
+[methods.vdn]
+epymarl_config = "vdn"
+use_fingerprint = false
+
+[methods.qmix]
+epymarl_config = "qmix"
+use_fingerprint = false
+
+# Pilot phase settings and 200k/500k budget decision rule (03-launcher steps 1 & 6).
 [pilot]
 review_env_steps = 200_000 # Review pickup curves, logs, and throughput with evaluation.
 shorter_budget_env_steps = 500_000 # Decide the production budget at this checkpoint.
+budget_env_steps = 500_000
 use_separate_training_seeds = true
 use_separate_evaluation_layout_seeds = true
-# Select the shorter budget only if every pilot seed for every method meets the
-# [evaluation] pickup threshold at 490,000 and 500,000 steps. The pilot uses the
-# same evaluation schedule and episode count. Otherwise use planned_budget_env_steps.
+# Record "500k" or "1M" here after evaluating all pilot seeds at 490k and 500k (03-launcher step 6).
+# Select 500k only if every pilot seed for every method reaches 24/32 pickups at both 490k and 500k.
+budget_decision = "pending"
+selected_production_budget_env_steps = 1_000_000
+training_seeds = [901, 902, 903, 904, 905]
+# 32 held-out pilot layout seeds, disjoint from production evaluation_layout_seeds.
+evaluation_layout_seeds = [
+    9000, 9001, 9002, 9003, 9004, 9005, 9006, 9007,
+    9008, 9009, 9010, 9011, 9012, 9013, 9014, 9015,
+    9016, 9017, 9018, 9019, 9020, 9021, 9022, 9023,
+    9024, 9025, 9026, 9027, 9028, 9029, 9030, 9031,
+]
+
+# Frozen production phase settings (03-launcher steps 1 & 6).
+[production]
+budget_env_steps = 1_000_000 # Update to 500_000 only if [pilot] 500k criterion is met.
+training_seeds = [11, 22, 33, 44, 55]
+fallback_training_seeds = [11, 22, 33]
+# 32 held-out production layout seeds, disjoint from pilot evaluation_layout_seeds.
+evaluation_layout_seeds = [
+    1000, 1001, 1002, 1003, 1004, 1005, 1006, 1007,
+    1008, 1009, 1010, 1011, 1012, 1013, 1014, 1015,
+    1016, 1017, 1018, 1019, 1020, 1021, 1022, 1023,
+    1024, 1025, 1026, 1027, 1028, 1029, 1030, 1031,
+]
+
+# Disposable integration phase for plumbing checks independent of the frozen production budget (03-launcher steps 2 & 5).
+[integration]
+budget_env_steps = 10_000
+checkpoint_interval_env_steps = 10_000
+save_model_interval_env_steps = 10_000
+training_seeds = [9901, 9902]
+# Reuses pilot layout seeds so production layouts remain strictly held out.
+evaluation_layout_seeds = [
+    9000, 9001, 9002, 9003, 9004, 9005, 9006, 9007,
+    9008, 9009, 9010, 9011, 9012, 9013, 9014, 9015,
+    9016, 9017, 9018, 9019, 9020, 9021, 9022, 9023,
+    9024, 9025, 9026, 9027, 9028, 9029, 9030, 9031,
+]
 
 [fingerprint]
 # iql_fp is the planned IQL variant. Both features are recorded at collection

@@ -1,4 +1,6 @@
 -r requirements.txt
-# Required to import EPyMARL's envs package at the pinned revision.
+# Required to import and run EPyMARL's Sacred trainer at the pinned revision (03-launcher step 1).
+PyYAML==6.0.3
+sacred==0.8.7
 torch==2.8.0
 smaclite @ git+https://github.com/uoe-agents/smaclite.git@0d6abbea1334011984ae4704a0ef7a33c36057d6
