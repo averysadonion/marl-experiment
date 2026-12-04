@@ -1,0 +1,70 @@
+# How quickly do agents learn to cooperate in Level-Based Foraging?
+
+## Research question and hypothesis
+
+How many training interactions do **baseline deep Independent Q-Learning (IQL), IQL with replay fingerprints, Value-Decomposition Networks (VDN), and QMIX** need to learn a reliable joint pickup? Once trained, how early in an episode do their agents make that pickup?
+
+Our main hypothesis is that fingerprinted IQL will reach reliable cooperation in fewer training steps than baseline deep IQL. Old experiences can be harder to interpret when teammates have changed their behavior. A fingerprint gives the Q-network clues about how the teammates acted when each experience was recorded. VDN and QMIX give two reference points for what a team can achieve by learning a joint action value. We will measure their ordering empirically.
+
+Foerster et al. tested fingerprints in StarCraft. Papoudakis et al. benchmarked IQL, VDN, and QMIX in LBF and reported maximum and average evaluation returns. Our extension combines a controlled fingerprint comparison with a direct measure of when cooperation emerges in LBF. The course connection is function approximation, temporal-difference learning, and the effects of inputs and network structure on sample efficiency. [Foerster et al.](https://proceedings.mlr.press/v70/foerster17b.html) · [Papoudakis et al., §4.4](https://datasets-benchmarks-proceedings.neurips.cc/paper/2021/file/a8baa56554f96369ab93e4f3bb068c22-Paper-round1.pdf)
+
+## Four methods, one task
+
+| Method | What changes in learning |
+|---|---|
+| **Baseline deep IQL** | Each agent estimates action values from its local observation history using a gated recurrent unit (GRU), episode replay, a target network, and the shared team reward. The agents share weights and each maintains its own memory. |
+| **IQL with fingerprints** | Use the same IQL learner. Two extra inputs give the fraction of the planned 1,000,000-step horizon elapsed and the exploration probability ε when the experience was collected. Store them with the experience and reuse the recorded values in replay, including the corresponding next observation for the target. During greedy evaluation, supply the checkpoint’s training-stage fingerprint and turn off random action selection. |
+| **VDN** | Train on the summed agent values, so each agent’s estimate contributes additively to the team value. |
+| **QMIX** | Train a state-conditioned network that combines agent values monotonically. In the pinned EPyMARL LBF wrapper, the mixer’s state is the two agents’ observations concatenated. Each agent still chooses its action locally. |
+
+Use one **8 × 8 forced-cooperation** LBF setting with **two agents, up to two foods, sight radius 2, and a 50-step limit**. Both agents must be beside the same food and choose the load action on the same step. Count a pickup when the food disappears. Sum the two environment rewards once to form the common team reward. [LBF implementation](https://github.com/uoe-agents/lb-foraging) · [EPyMARL](https://github.com/uoe-agents/epymarl)
+
+Plan **four methods × five matched training seeds = 20 runs**. Use a parameter-shared GRU of the same hidden width for all four methods. With sight radius 2, memory can help an agent track where it last saw its partner. Papoudakis et al. selected GRUs for parameter-shared IQL, VDN, and QMIX in LBF. Foerster et al. observed smaller fingerprint gains with recurrent agents in StarCraft, so the question here is whether explicit training-stage information adds value beyond observation history in LBF. [Papoudakis et al., Appendix I, Tables 12, 26, and 28](https://arxiv.org/html/2006.07869) · [Foerster et al., §6.2](https://proceedings.mlr.press/v70/foerster17b/foerster17b.pdf)
+
+Explicitly enable recurrence for every method. Match the optimizer learning rate, exploration schedule, replay settings, target updates, and training-step budget. Reset each agent’s hidden state at every episode start and replay each sampled episode in time order with its recorded inputs.
+
+## Training budget and pilot
+
+Plan for **1,000,000 joint training steps per seed** for all four methods. Run the pilot on training seeds and evaluation layouts reserved for the pilot. Use the same 10,000-step evaluation schedule and 32 greedy episodes per checkpoint. At **200,000 steps**, review each method’s joint-pickup curve, check the episode logs, and project total runtime for the main runs.
+
+At **500,000 steps**, choose a common **500,000-step** budget if every pilot seed for every method records a joint pickup in at least **24 of 32 episodes** at both the **490,000- and 500,000-step checkpoints**. Otherwise, retain the **1,000,000-step** budget. Use the fixed 1,000,000-step denominator for the training-stage fingerprint and specify the shared exploration schedule in absolute training steps for either stopping point. Record the selected budget and freeze the setup before starting the main runs on the matched production seeds.
+
+## What we will record and measure
+
+One **training step** is one joint interaction with LBF. Evaluation steps are counted separately. Evaluate the untrained policy, then every **10,000 training steps** through the common final budget. At each checkpoint, run **32 greedy episodes** on the same held-out layout seeds for every method and training seed. Use separate layouts for the pilot.
+
+**One row per evaluation episode** records method, training seed, training step, layout seed, episode length, initial food count, the step of each actual pickup, food remaining, and undiscounted team return. An empty pickup list is a valid observation. Record each run’s elapsed training time separately. Determine a full clear from the food remaining because the episode can also end at the time limit.
+
+| Measure | Calculation and interpretation |
+|---|---|
+| **1. Training steps to reliable cooperation** | At every checkpoint and for each training seed, compute the percentage of the 32 episodes with **at least one joint pickup**. The proposed criterion is **75% (24/32) at two consecutive checkpoints**. Credit the first checkpoint once the second confirms it. Report each seed’s step count, how many seeds reached the criterion by the budget, and the median if at least half reached it. Label the others “unreached by budget.” |
+| **2. Cooperation throughout training** | Plot that pickup percentage against training steps. For each seed, use trapezoids to calculate the area under the curve and divide by the training budget. The result ranges from 0 to 1 and reflects both how early cooperation emerges and how often it persists. It remains informative if few seeds reach 75%. |
+| **3. Speed within a trained episode** | At the final checkpoint, report the percentage of **all** episodes with a first joint pickup by steps **10, 25, and 50**. An episode with zero pickups stays in the denominator at every step. This distinguishes fast coordination from occasional quick successes. |
+| **4. Collection and full clears** | For every episode, divide foods collected by foods actually spawned. Also record whether every food was collected. Report the final mean fraction and full-clear percentage. A team that learns to collect the first food can still struggle with the second. |
+| **5. Peak, average, and final team return** | Sum the original, undiscounted LBF team rewards within each episode. Average the 32 episode returns per training seed, then average seeds equally at each checkpoint. **Maximum evaluation return** is the highest of those checkpoint means. Record the earliest step attaining it. **Average return** is the mean of the checkpoint means across training. **Final return** is the mean at the last checkpoint. Save the largest single-episode return as a separate diagnostic. [Papoudakis et al., §4.4](https://datasets-benchmarks-proceedings.neurips.cc/paper/2021/file/a8baa56554f96369ab93e4f3bb068c22-Paper-round1.pdf) |
+| **6. Late stability** | For each seed, report the mean joint-pickup percentage over the final five checkpoints and its range in percentage points. Use the mean to describe the level achieved and the range to describe how much it fluctuated. This describes stability within the observed budget. |
+
+In this LBF configuration, foods in an episode have equal value, rewards are normalized, and failed loads have zero penalty. Team return therefore equals the fraction collected. Keep both for benchmark comparability and an instrumentation check. A seeded check with sampled actions collected one of two foods at step 24. Adding four idle steps moved that pickup to step 28 and left return at 0.50 in both episodes.
+
+**Analysis.** Show individual training seeds on the joint-pickup curves and summarize them by method. For the main hypothesis, compare threshold attainment and the difference in normalized area between the two IQL variants on matched seeds. Show VDN and QMIX on the same axes. A second plot of mean return and a small table of peak, average, and final performance will show whether early gains last. A single high checkpoint can reflect evaluation noise. The independent replications are the training seeds. Similar peaks can coexist with different learning speeds, and a stable low success rate is a possible outcome. [Agarwal et al.](https://arxiv.org/abs/2108.13264)
+
+## Literature review and report outline
+
+| Reading | Where it earns a citation |
+|---|---|
+| Tan on independent learners and Mnih et al. on DQN | **Background and Methods.** Trace the move from tabular action values to neural approximation, replay, and target networks. [Tan](https://web.mit.edu/16.412j/www/html/Advanced%20lectures/2004/Multi-AgentReinforcementLearningIndependentVersusCooperativeAgents.pdf) · [Mnih et al.](https://doi.org/10.1038/nature14236) |
+| Foerster et al. on experience replay | **Background, Methods, and Discussion.** Explain why learning teammates make older transitions ambiguous, what the two fingerprint inputs encode, and how the LBF findings compare with StarCraft. [Foerster et al.](https://proceedings.mlr.press/v70/foerster17b.html) |
+| Sunehag et al. on VDN and Rashid et al. on QMIX | **Background and Methods.** Explain additive and monotonic mixing, the team-level training target, and decentralized action selection. [VDN](https://arxiv.org/abs/1706.05296) · [QMIX](https://proceedings.mlr.press/v80/rashid18a.html) |
+| Papoudakis et al. and Agarwal et al. | **Introduction, Methods, and Results.** Establish the LBF benchmark precedent, define comparable return summaries, and explain uncertainty across a small number of runs. [Benchmark](https://datasets-benchmarks-proceedings.neurips.cc/paper/2021/hash/a8baa56554f96369ab93e4f3bb068c22-Abstract-round1.html) · [Evaluation with few runs](https://arxiv.org/abs/2108.13264) |
+| QTRAN, Weighted QMIX, and COMA | **Related Work and Discussion.** Use the first two to discuss limits of factorization and COMA for an alternative approach to assigning credit for team outcomes. [QTRAN](https://proceedings.mlr.press/v97/son19a.html) · [Weighted QMIX](https://proceedings.neurips.cc/paper_files/paper/2020/hash/73a427badebe0e32caa2e1fc7530b7f3-Abstract.html) · [COMA](https://ojs.aaai.org/index.php/AAAI/article/view/11794) |
+
+| Report section | What to include |
+|---|---|
+| **Abstract · 5** | State the task, four methods, primary measure, principal measured difference, and one limitation. Write last. |
+| **Introduction · 10** | Motivate reliable joint action. State the fingerprint hypothesis, the role of the two reference methods, and the extension to the LBF benchmark. |
+| **Background / Related Work · 20** | Connect deep Q-learning, replay nonstationarity and fingerprints, then explain joint value decomposition. Show what the earlier papers actually tested. |
+| **Methods · 30** | Present the independent TD target, fingerprint inputs, VDN sum and QMIX monotonicity constraint. Define the joint-pickup event, threshold, evaluation schedule, seed handling, and controls. |
+| **Results · 20** | Lead with time to reliable cooperation and the seed-level curves. Use within-episode timing, full clears, and return summaries to explain differences, ties, or thresholds that were never reached. |
+| **Conclusion / Future Work · 5** | Answer the fingerprint question and situate the result against VDN and QMIX. Limit conclusions to the tested task and budget. A second visibility range is a natural follow-up. |
+
+The remaining **10 points** cover format and style. Use the IEEE conference template with consistent notation, readable figures, and author details. [Course marking scheme](</Users/hanigherwi/Downloads/marking scheme - Final Project Reports.pdf>) · [Course syllabus](</Users/hanigherwi/Downloads/Lecture 1.pdf>)

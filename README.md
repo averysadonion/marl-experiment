@@ -1,6 +1,8 @@
 # MARL experiment
 
-Compare IQL, VDN, and QMIX on cooperative Level-Based Foraging (LBF) with two observation ranges and a common team reward. This scaffold provides environment setup and a headless reset/step check.
+The planned comparison measures how quickly baseline deep IQL, IQL with replay fingerprints, VDN, and QMIX learn a joint pickup in Level-Based Foraging (LBF). The main experiment uses the reduced-sight, two-agent forced-cooperation task and a common team reward. This scaffold provides environment setup and a headless reset/step check for both registered sight settings.
+
+The planning record in [configs/experiment.toml](configs/experiment.toml) defines the checkpoint schedule, cooperation threshold, and return summaries. Fingerprinted IQL and the production evaluation logger are planned additions.
 
 ## Local setup
 
@@ -42,6 +44,6 @@ The `gymma` wrapper replays the same actions and checks observations, episode en
 | Path | Purpose |
 | --- | --- |
 | [`configs/lbf.toml`](configs/lbf.toml) | Provisional variants using the same cooperative 8×8 task, two agents, up to two food items, and a 50-step limit. Sight is 8 for full visibility and 2 for reduced visibility. |
-| [`configs/experiment.toml`](configs/experiment.toml) | Planned methods, comparison controls, and evaluation settings to confirm during the pilot. |
+| [`configs/experiment.toml`](configs/experiment.toml) | Four-method study design, evaluation schedule, and metric definitions. The pilot sets the common training budget. |
 | [`scripts/smoke_lbf.py`](scripts/smoke_lbf.py) | Local LBF and EPyMARL environment checks. |
 | [`runs/`](runs/README.md) | Location and layout for future run artifacts. |

@@ -1,24 +1,70 @@
-# Planning record. The environment smoke check reads configs/lbf.toml.
+# Planning record. The reset/step smoke check also exercises the full-sight variant.
+# The production experiment uses only the reduced-sight forced-cooperation task.
 [experiment]
-methods = ["iql", "vdn", "qmix"]
-conditions = ["full", "reduced"]
-training_seeds_per_condition = 5 # 30 planned runs across methods and conditions.
+methods = ["iql", "iql_fp", "vdn", "qmix"]
+conditions = ["reduced"]
+training_seeds_per_condition = 5 # 20 runs with the same seed list for every method.
 
 [training]
-# Confirm the shared parameter-sharing setting, comparable networks, matched
-# interaction budget, equal tuning allowance, and exact seeds during the pilot.
-# Record the state input EPyMARL supplies to QMIX in each visibility condition.
+parameter_sharing = true
+# Apply these EPyMARL overrides after loading each method preset.
+agent = "rnn"
+use_rnn = true
+planned_budget_env_steps = 1_000_000
+# Use the same exploration schedule in absolute training steps for either budget.
+# Freeze training seeds and explicit network width, exploration, replay,
+# optimization, and target settings before the main runs.
+
+[pilot]
+review_env_steps = 200_000 # Review pickup curves, logs, and throughput with evaluation.
+shorter_budget_env_steps = 500_000 # Decide the production budget at this checkpoint.
+use_separate_training_seeds = true
+use_separate_evaluation_layout_seeds = true
+# Select the shorter budget only if every pilot seed for every method meets the
+# [evaluation] pickup threshold at 490,000 and 500,000 steps. The pilot uses the
+# same evaluation schedule and episode count. Otherwise use planned_budget_env_steps.
+
+[fingerprint]
+# iql_fp is the planned IQL variant. Both features are recorded at collection
+# and replayed with the corresponding observations, including target inputs.
+features = ["training_budget_fraction", "collection_exploration_epsilon"]
+normalization_env_steps = 1_000_000 # Fixed across the pilot and both production budgets.
+evaluation_inputs = "checkpoint_training_stage"
 
 [evaluation]
 greedy = true
 use_shared_held_out_episode_seeds = true
-primary_metric = "fraction_of_items_collected"
+episodes_per_checkpoint = 32
+checkpoint_interval_env_steps = 10000
+include_untrained_checkpoint = true
+primary_metric = "training_steps_to_reliable_joint_pickup"
+joint_pickup_episode_fraction = 0.75
+consecutive_checkpoints = 2 # Credit the first of two qualifying checkpoints.
+first_pickup_deadlines = [10, 25, 50]
+late_window_checkpoints = 5
 secondary_metrics = [
-    "full_task_success_rate",
-    "evaluation_performance_by_training_interactions",
-    "variation_across_training_seeds",
+    "joint_pickup_rate_by_checkpoint",
+    "normalized_joint_pickup_auc",
+    "fraction_of_seeds_reaching_criterion",
+    "final_first_pickup_rate_by_episode_step",
+    "final_fraction_of_items_collected",
+    "final_full_clear_rate",
+    "maximum_checkpoint_mean_team_return",
+    "training_step_of_maximum_checkpoint_mean_return",
+    "mean_team_return_across_checkpoints",
+    "final_mean_team_return",
+    "maximum_single_episode_team_return",
+    "late_joint_pickup_rate_mean_and_range",
     "training_wall_time",
 ]
-# Confirm the held-out seed list and evaluation schedule during the pilot.
-# Count actual food items at reset and episode end to measure collection and
-# identify full-task success, since reaching the time limit also ends an episode.
+# Take the peak after averaging evaluation episodes and then training seeds at
+# each shared checkpoint. For tied peaks, record the earliest checkpoint.
+# Determine pickups and full clears from food disappearing from the field.
+# Unreached thresholds remain unreached at the common training budget.
+
+[logging]
+evaluation_episode_fields = [
+    "method", "training_seed", "training_env_steps", "evaluation_layout_seed",
+    "episode_length", "initial_food_count", "pickup_steps", "food_remaining",
+    "undiscounted_team_return",
+]
