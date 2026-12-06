@@ -52,10 +52,13 @@ use_fingerprint = false
 epymarl_config = "iql"
 use_fingerprint = true
 
-# VDN inherits [training] defaults pending its matched pilot comparison.
 [methods.vdn]
 epymarl_config = "vdn"
 use_fingerprint = false
+
+# VDN reached criterion on 3/3 matched pilot seeds with soft targets and 2/3 with hard.
+[methods.vdn.training_overrides]
+target_update_interval_or_tau = 0.01
 
 [methods.qmix]
 epymarl_config = "qmix"
@@ -73,9 +76,8 @@ shorter_budget_env_steps = 500_000 # Decide the production budget at this checkp
 budget_env_steps = 500_000
 use_separate_training_seeds = true
 use_separate_evaluation_layout_seeds = true
-# Record "500k" or "1M" here after evaluating all pilot seeds at 490k and 500k (03-launcher step 6).
-# Select 500k only if every pilot seed for every method reaches 24/32 pickups at both 490k and 500k.
-budget_decision = "pending"
+# The 500k rule required all 20 pilot runs to pass at both 490k and 500k. Only 16 passed.
+budget_decision = "1M"
 selected_production_budget_env_steps = 1_000_000
 training_seeds = [901, 902, 903, 904, 905]
 # 32 held-out pilot layout seeds, disjoint from production evaluation_layout_seeds.
@@ -88,7 +90,7 @@ evaluation_layout_seeds = [
 
 # Frozen production phase settings (03-launcher steps 1 & 6).
 [production]
-budget_env_steps = 1_000_000 # Update to 500_000 only if [pilot] 500k criterion is met.
+budget_env_steps = 1_000_000
 training_seeds = [11, 22, 33, 44, 55]
 fallback_training_seeds = [11, 22, 33]
 # 32 held-out production layout seeds, disjoint from pilot evaluation_layout_seeds.

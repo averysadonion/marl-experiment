@@ -162,6 +162,10 @@ class TestConfigAndValidation(unittest.TestCase):
 
     def test_seed_and_frozen_budget_validation(self):
         exp_cfg, lbf_cfg = launcher.load_study_configs(REPO_ROOT)
+        self.assertEqual(exp_cfg["pilot"]["budget_decision"], "1M")
+        self.assertEqual(exp_cfg["pilot"]["selected_production_budget_env_steps"], 1_000_000)
+        self.assertEqual(exp_cfg["production"]["training_seeds"], [11, 22, 33, 44, 55])
+
         # Valid pilot seed succeeds.
         spec = launcher.validate_run_request(exp_cfg, lbf_cfg, "pilot", "iql", 901)
         self.assertEqual(spec["budget_env_steps"], 500_000)
@@ -214,14 +218,11 @@ class TestConfigAndValidation(unittest.TestCase):
         """Reject overrides on IQL/iql_fp and reject non-whitelisted keys on VDN/QMIX."""
         exp_cfg, lbf_cfg = launcher.load_study_configs(REPO_ROOT)
 
-        # Default config: QMIX overrides target_update_interval_or_tau to 0.01; others inherit [training].
-        qmix_spec = launcher.validate_run_request(exp_cfg, lbf_cfg, "pilot", "qmix", 901)
-        self.assertEqual(
-            qmix_spec["method_training_overrides"],
-            {"target_update_interval_or_tau": 0.01},
-        )
-        for m in ("iql", "iql_fp", "vdn"):
-            spec = launcher.validate_run_request(exp_cfg, lbf_cfg, "pilot", m, 901)
+        for method in ("vdn", "qmix"):
+            spec = launcher.validate_run_request(exp_cfg, lbf_cfg, "production", method, 11)
+            self.assertEqual(spec["method_training_overrides"], {"target_update_interval_or_tau": 0.01})
+        for method in ("iql", "iql_fp"):
+            spec = launcher.validate_run_request(exp_cfg, lbf_cfg, "production", method, 11)
             self.assertEqual(spec["method_training_overrides"], {})
 
         # Any method-specific override on iql or iql_fp must be rejected.
@@ -277,10 +278,10 @@ class TestConfigAndValidation(unittest.TestCase):
         self.assertEqual(epymarl_overrides["target_update_interval_or_tau"], 0.01)
 
     def test_four_method_resolved_config_parity(self):
-        """03-launcher step 5: verify all-4 protocol invariants, strict IQL pair parity, and QMIX override."""
+        """Verify resolved production settings for both IQL variants, VDN and QMIX."""
         resolved = {
             method: launcher.resolve_only_config(
-                phase="pilot", method=method, seed=901, repo_root=REPO_ROOT
+                phase="production", method=method, seed=11, repo_root=REPO_ROOT
             )
             for method in ("iql", "iql_fp", "vdn", "qmix")
         }
@@ -345,11 +346,12 @@ class TestConfigAndValidation(unittest.TestCase):
             self.assertEqual(cfg["hidden_dim"], 64)
             self.assertEqual(cfg["lr"], 0.0005)
             self.assertEqual(cfg["study_fingerprint_horizon"], 1_000_000)
+            self.assertEqual(cfg["t_max"], 1_000_000)
 
-        # Initial target-update settings: iql/iql_fp/vdn inherit 200; qmix overrides to soft tau=0.01.
+        # Production uses hard target updates for the IQL pair and soft updates for both reference methods.
         self.assertEqual(resolved["iql"]["target_update_interval_or_tau"], 200)
         self.assertEqual(resolved["iql_fp"]["target_update_interval_or_tau"], 200)
-        self.assertEqual(resolved["vdn"]["target_update_interval_or_tau"], 200)
+        self.assertEqual(resolved["vdn"]["target_update_interval_or_tau"], 0.01)
         self.assertEqual(resolved["qmix"]["target_update_interval_or_tau"], 0.01)
 
         # Verify distinct mixer and fingerprint shapes; QMIX state == 2 * raw_obs_shape.
