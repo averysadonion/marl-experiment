@@ -210,8 +210,74 @@ class TestConfigAndValidation(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             launcher.verify_upstream_epymarl(REPO_ROOT, bad_cfg)
 
+    def test_method_training_override_guardrails(self):
+        """Reject overrides on IQL/iql_fp and reject non-whitelisted keys on VDN/QMIX."""
+        exp_cfg, lbf_cfg = launcher.load_study_configs(REPO_ROOT)
+
+        # Default config: QMIX overrides target_update_interval_or_tau to 0.01; others inherit [training].
+        qmix_spec = launcher.validate_run_request(exp_cfg, lbf_cfg, "pilot", "qmix", 901)
+        self.assertEqual(
+            qmix_spec["method_training_overrides"],
+            {"target_update_interval_or_tau": 0.01},
+        )
+        for m in ("iql", "iql_fp", "vdn"):
+            spec = launcher.validate_run_request(exp_cfg, lbf_cfg, "pilot", m, 901)
+            self.assertEqual(spec["method_training_overrides"], {})
+
+        # Any method-specific override on iql or iql_fp must be rejected.
+        for iql_variant in ("iql", "iql_fp"):
+            bad_cfg = copy.deepcopy(exp_cfg)
+            bad_cfg["methods"][iql_variant]["training_overrides"] = {
+                "target_update_interval_or_tau": 0.01
+            }
+            with self.assertRaises(ValueError):
+                launcher.validate_run_request(bad_cfg, lbf_cfg, "pilot", iql_variant, 901)
+            # Even launching another method fails fast if experiment.toml violates the IQL invariant.
+            with self.assertRaises(ValueError):
+                launcher.validate_run_request(bad_cfg, lbf_cfg, "pilot", "qmix", 901)
+
+        # Non-whitelisted keys (protocol invariants) must be rejected on reference methods.
+        for bad_key, bad_val in (
+            ("hidden_dim", 128),
+            ("use_rnn", False),
+            ("epsilon_anneal_time", 50_000),
+            ("buffer_size", 1000),
+            ("common_reward", False),
+        ):
+            bad_cfg = copy.deepcopy(exp_cfg)
+            bad_cfg["methods"]["vdn"]["training_overrides"] = {bad_key: bad_val}
+            with self.assertRaises(ValueError):
+                launcher.validate_run_request(bad_cfg, lbf_cfg, "pilot", "vdn", 901)
+
+        # Non-positive or boolean values for whitelisted keys must be rejected.
+        for bad_val in (0, -0.01, True):
+            bad_cfg = copy.deepcopy(exp_cfg)
+            bad_cfg["methods"]["qmix"]["training_overrides"] = {
+                "target_update_interval_or_tau": bad_val
+            }
+            with self.assertRaises(ValueError):
+                launcher.validate_run_request(bad_cfg, lbf_cfg, "pilot", "qmix", 901)
+
+        # Valid whitelisted overrides on VDN are accepted and applied on top of [training].
+        vdn_cfg = copy.deepcopy(exp_cfg)
+        vdn_cfg["methods"]["vdn"]["training_overrides"] = {
+            "lr": 0.0003,
+            "target_update_interval_or_tau": 0.01,
+        }
+        vdn_spec = launcher.validate_run_request(vdn_cfg, lbf_cfg, "pilot", "vdn", 901)
+        epymarl_overrides = launcher.build_epymarl_overrides(
+            vdn_cfg,
+            vdn_spec,
+            run_dir=None,
+            resolved_config_path=Path("/tmp/resolved.json"),
+            runtime_stats_path=None,
+            resolve_only=True,
+        )
+        self.assertEqual(epymarl_overrides["lr"], 0.0003)
+        self.assertEqual(epymarl_overrides["target_update_interval_or_tau"], 0.01)
+
     def test_four_method_resolved_config_parity(self):
-        """03-launcher step 5: compare all four resolved configs from Sacred + EPyMARL."""
+        """03-launcher step 5: verify all-4 protocol invariants, strict IQL pair parity, and QMIX override."""
         resolved = {
             method: launcher.resolve_only_config(
                 phase="pilot", method=method, seed=901, repo_root=REPO_ROOT
@@ -219,11 +285,11 @@ class TestConfigAndValidation(unittest.TestCase):
             for method in ("iql", "iql_fp", "vdn", "qmix")
         }
 
-        shared_keys = (
+        # Protocol invariants that must remain identical across all four methods.
+        protocol_invariant_keys = (
             "agent",
             "use_rnn",
             "hidden_dim",
-            "lr",
             "action_selector",
             "epsilon_start",
             "epsilon_finish",
@@ -231,7 +297,6 @@ class TestConfigAndValidation(unittest.TestCase):
             "evaluation_epsilon",
             "buffer_size",
             "batch_size",
-            "target_update_interval_or_tau",
             "common_reward",
             "reward_scalarisation",
             "gamma",
@@ -247,12 +312,22 @@ class TestConfigAndValidation(unittest.TestCase):
             "study_fingerprint_horizon",
             "study_eval_layout_seeds",
         )
-        for key in shared_keys:
+        for key in protocol_invariant_keys:
             values = {m: resolved[m][key] for m in resolved}
             self.assertEqual(
                 len({json.dumps(v, sort_keys=True) for v in values.values()}),
                 1,
                 f"Mismatch across methods for {key}: {values}",
+            )
+
+        # Strict IQL vs iql_fp parity across ALL shared + whitelisted training hyperparameters.
+        for key in protocol_invariant_keys + tuple(
+            sorted(launcher.ALLOWED_METHOD_TRAINING_OVERRIDE_KEYS)
+        ):
+            self.assertEqual(
+                resolved["iql"][key],
+                resolved["iql_fp"][key],
+                f"IQL pair diverged on {key}: {resolved['iql'][key]!r} vs {resolved['iql_fp'][key]!r}",
             )
 
         # Confirm reduced sight, summed common reward once, GRU width 64, lr 0.0005, 1M fp horizon.
@@ -270,6 +345,12 @@ class TestConfigAndValidation(unittest.TestCase):
             self.assertEqual(cfg["hidden_dim"], 64)
             self.assertEqual(cfg["lr"], 0.0005)
             self.assertEqual(cfg["study_fingerprint_horizon"], 1_000_000)
+
+        # Initial target-update settings: iql/iql_fp/vdn inherit 200; qmix overrides to soft tau=0.01.
+        self.assertEqual(resolved["iql"]["target_update_interval_or_tau"], 200)
+        self.assertEqual(resolved["iql_fp"]["target_update_interval_or_tau"], 200)
+        self.assertEqual(resolved["vdn"]["target_update_interval_or_tau"], 200)
+        self.assertEqual(resolved["qmix"]["target_update_interval_or_tau"], 0.01)
 
         # Verify distinct mixer and fingerprint shapes; QMIX state == 2 * raw_obs_shape.
         self.assertIsNone(resolved["iql"]["mixer"])

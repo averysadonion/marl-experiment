@@ -20,6 +20,15 @@ EXPERIMENT_CONFIG_PATH = REPO_ROOT / "configs" / "experiment.toml"
 LBF_CONFIG_PATH = REPO_ROOT / "configs" / "lbf.toml"
 VALID_PHASES = ("integration", "pilot", "production")
 
+# Only reference baselines (VDN, QMIX) may declare method-specific tuning overrides;
+# IQL and iql_fp must always inherit [training] directly so fingerprints stay the sole difference.
+METHODS_ALLOWING_TRAINING_OVERRIDES = frozenset({"vdn", "qmix"})
+# Whitelist of algorithm-tuning keys allowed in [methods.<name>.training_overrides];
+# protocol invariants (architecture, exploration, budget, reward, eval) cannot be overridden.
+ALLOWED_METHOD_TRAINING_OVERRIDE_KEYS = frozenset(
+    {"lr", "target_update_interval_or_tau"}
+)
+
 
 def load_study_configs(repo_root: Path = REPO_ROOT) -> tuple[dict, dict]:
     """Load frozen experiment settings and registered LBF settings (03-launcher step 1)."""
@@ -131,6 +140,47 @@ def validate_layout_lists(experiment_cfg: dict) -> None:
         )
 
 
+def validate_method_training_overrides(experiment_cfg: dict) -> dict[str, dict]:
+    """Validate optional [methods.<name>.training_overrides] against method and key whitelists."""
+    validated: dict[str, dict] = {}
+    for method_name, method_cfg in experiment_cfg["methods"].items():
+        raw_overrides = method_cfg.get("training_overrides")
+        if raw_overrides is None:
+            validated[method_name] = {}
+            continue
+        if not isinstance(raw_overrides, dict):
+            raise ValueError(
+                f"methods.{method_name}.training_overrides must be a table/dict."
+            )
+
+        if method_name not in METHODS_ALLOWING_TRAINING_OVERRIDES:
+            if raw_overrides:
+                raise ValueError(
+                    f"Method {method_name!r} cannot define training_overrides "
+                    f"({sorted(raw_overrides.keys())}); IQL variants must inherit [training] "
+                    "directly so fingerprints remain the only experimental difference."
+                )
+            validated[method_name] = {}
+            continue
+
+        disallowed = set(raw_overrides.keys()) - ALLOWED_METHOD_TRAINING_OVERRIDE_KEYS
+        if disallowed:
+            raise ValueError(
+                f"Disallowed training_overrides keys for {method_name!r}: {sorted(disallowed)}. "
+                f"Allowed keys: {sorted(ALLOWED_METHOD_TRAINING_OVERRIDE_KEYS)}."
+            )
+
+        clean: dict[str, int | float] = {}
+        for key, value in raw_overrides.items():
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0:
+                raise ValueError(
+                    f"methods.{method_name}.training_overrides.{key} must be a positive number, got {value!r}."
+                )
+            clean[key] = float(value) if key == "lr" else value
+        validated[method_name] = clean
+    return validated
+
+
 def validate_run_request(
     experiment_cfg: dict,
     lbf_cfg: dict,
@@ -143,6 +193,7 @@ def validate_run_request(
 ) -> dict:
     """Validate phase, method, condition, seed membership, and frozen budget rules (03-launcher steps 1-2)."""
     validate_layout_lists(experiment_cfg)
+    all_method_overrides = validate_method_training_overrides(experiment_cfg)
 
     if phase not in VALID_PHASES:
         raise ValueError(f"Unsupported phase {phase!r}; expected one of {VALID_PHASES}.")
@@ -205,6 +256,7 @@ def validate_run_request(
         "seed": int(seed),
         "epymarl_config": method_cfg["epymarl_config"],
         "use_fingerprint": bool(method_cfg["use_fingerprint"]),
+        "method_training_overrides": dict(all_method_overrides[method]),
         "budget_env_steps": budget_env_steps,
         "checkpoint_interval_env_steps": checkpoint_interval,
         "save_model_interval_env_steps": save_model_interval,
@@ -279,6 +331,9 @@ def build_epymarl_overrides(
             str(runtime_stats_path) if runtime_stats_path is not None else None
         ),
     }
+    # Apply validated method-specific tuning overrides (VDN/QMIX only) on top of [training].
+    for key, value in spec.get("method_training_overrides", {}).items():
+        overrides[key] = value
     if run_dir is not None:
         overrides["local_results_path"] = str(run_dir)
     return overrides
@@ -501,6 +556,7 @@ def launch_run(
         "method": spec["method"],
         "epymarl_preset": spec["epymarl_config"],
         "use_fingerprint": spec["use_fingerprint"],
+        "method_training_overrides": dict(spec["method_training_overrides"]),
         "condition": spec["condition"],
         "phase": spec["phase"],
         "training_seed": spec["seed"],

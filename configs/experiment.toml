@@ -42,6 +42,8 @@ save_model_interval_env_steps = 10_000
 planned_budget_env_steps = 1_000_000
 
 # Method-to-EPyMARL preset mapping; iql_fp reuses the iql preset plus fingerprinting (03-launcher step 2).
+# Both IQL variants must inherit [training] directly (method overrides are rejected) so
+# replay fingerprints remain the only experimental difference between iql and iql_fp.
 [methods.iql]
 epymarl_config = "iql"
 use_fingerprint = false
@@ -50,6 +52,7 @@ use_fingerprint = false
 epymarl_config = "iql"
 use_fingerprint = true
 
+# VDN inherits [training] defaults pending its matched pilot comparison.
 [methods.vdn]
 epymarl_config = "vdn"
 use_fingerprint = false
@@ -57,6 +60,11 @@ use_fingerprint = false
 [methods.qmix]
 epymarl_config = "qmix"
 use_fingerprint = false
+
+# Pre-production amendment: QMIX pilot diagnostics showed sensitivity to hard target
+# updates (0/3 seeds reached criterion vs 2/3 with soft targets at tau = 0.01).
+[methods.qmix.training_overrides]
+target_update_interval_or_tau = 0.01
 
 # Pilot phase settings and 200k/500k budget decision rule (03-launcher steps 1 & 6).
 [pilot]
