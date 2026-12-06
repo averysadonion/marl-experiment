@@ -21,7 +21,23 @@ Use one **8 × 8 forced-cooperation** LBF setting with **two agents, up to two f
 
 Plan **four methods × five matched training seeds = 20 runs**. Use a parameter-shared GRU of the same hidden width for all four methods. With sight radius 2, memory can help an agent track where it last saw its partner. Papoudakis et al. selected GRUs for parameter-shared IQL, VDN, and QMIX in LBF. Foerster et al. observed smaller fingerprint gains with recurrent agents in StarCraft, so the question here is whether explicit training-stage information adds value beyond observation history in LBF. [Papoudakis et al., Appendix I, Tables 12, 26, and 28](https://arxiv.org/html/2006.07869) · [Foerster et al., §6.2](https://proceedings.mlr.press/v70/foerster17b/foerster17b.pdf)
 
-Explicitly enable recurrence for every method. Match the optimizer learning rate, exploration schedule, replay settings, target updates, and training-step budget. Reset each agent’s hidden state at every episode start and replay each sampled episode in time order with its recorded inputs.
+Explicitly enable recurrence for every method. Match the optimizer learning rate, exploration schedule, replay settings, and training-step budget. The original plan also matched target updates across methods. The amendment below records the settings for the reference methods. Reset each agent’s hidden state at every episode start and replay each sampled episode in time order with its recorded inputs.
+
+### Protocol amendment · December 5, 2026
+
+The primary comparison isolates the effect of adding replay fingerprints. IQL and fingerprinted IQL both inherit the shared training settings, including a learning rate of 0.0005 and a hard target-network copy every 200 learner updates. For the VDN and QMIX reference methods, pilot data can inform the target-update rule. All four methods use the same evaluation schedule, held-out layouts within each phase, and cooperation criterion. [Experiment configuration](../configs/experiment.toml)
+
+**QMIX decision.** Use soft target updates with τ = 0.01 at each learner update and a learning rate of 0.0005. We compared hard and soft updates over 500,000 joint training steps on the same three pilot seeds. Each pair used identical starting weights and the same 32 evaluation layouts. The table records the first of two consecutive checkpoints with a pickup in at least 24 of 32 games.
+
+| Pilot seed | Hard updates every 200 learner updates | Soft updates with τ = 0.01 |
+|---|---|---|
+| 901 | Unreached by 500k | 460k, confirmed at 470k |
+| 902 | Unreached by 500k | 470k, confirmed at 480k |
+| 903 | Unreached by 500k | Unreached by 500k |
+
+Soft updates met the criterion on two of three seeds, while hard updates met it on zero. Seed 903 also had a lower pickup rate averaged over training with soft updates, so the benefit varied by seed. Papoudakis et al. also selected soft updates for parameter-shared QMIX on LBF, at a learning rate of 0.0003. [Papoudakis et al., Appendix I, Table 28](https://arxiv.org/html/2006.07869#A9.T28)
+
+**VDN selection rule.** The current default is a hard copy every 200 learner updates. Compare it with τ = 0.01 on pilot seeds 901–903, using 0.0005 learning rate, 500,000 training steps, and the same evaluator in both conditions. Select the setting with more seeds reaching reliable cooperation by 500k. If the counts tie, choose the higher mean normalized pickup AUC across the three seeds. If both measures tie, retain hard updates. Record the selected setting and freeze the configuration before running the matched production seeds. Report the target-update diagnostics as pilot evidence.
 
 ## Training budget and pilot
 
