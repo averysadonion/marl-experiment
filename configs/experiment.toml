@@ -1,0 +1,161 @@
+# Frozen study protocol and shared experiment settings (03-launcher step 1).
+# The production experiment uses only the reduced-sight forced-cooperation task.
+[experiment]
+methods = ["iql", "iql_fp", "vdn", "qmix"]
+conditions = ["reduced"]
+training_seeds_per_condition = 5 # 20 runs with the same seed list for every method.
+fallback_training_seeds_per_condition = 3 # Roadmap fallback (12 balanced runs) if compute requires it.
+
+# Pinned upstream EPyMARL checkout and tracked integration patch (03-launcher step 4).
+[upstream]
+epymarl_dir = ".upstream/epymarl"
+epymarl_commit = "cbc38c09588064eab978501d0f12c2cf58fa7fc2"
+patch_path = "patches/epymarl-study.patch"
+
+# Shared EPyMARL training overrides applied LAST after loading each method preset (03-launcher steps 1-2).
+[training]
+parameter_sharing = true
+agent = "rnn"
+use_rnn = true
+hidden_dim = 64 # Matches the 5k pilots and Papoudakis et al. LBF setup.
+lr = 0.0005 # Matches the 5k pilots and Papoudakis et al. LBF setup.
+action_selector = "epsilon_greedy"
+epsilon_start = 1.0
+epsilon_finish = 0.05
+# Shared exploration schedule in absolute training steps for both 500k and 1M budgets.
+epsilon_anneal_time = 200_000
+evaluation_epsilon = 0.0
+buffer_size = 5000
+batch_size = 32
+target_update_interval_or_tau = 200
+gamma = 0.99
+grad_norm_clip = 10
+double_q = true
+standardise_returns = false
+standardise_rewards = true
+obs_agent_id = true
+obs_last_action = false
+obs_individual_obs = false
+use_cuda = false
+save_model = true
+save_model_interval_env_steps = 10_000
+planned_budget_env_steps = 1_000_000
+
+# Method-to-EPyMARL preset mapping; iql_fp reuses the iql preset plus fingerprinting (03-launcher step 2).
+# Both IQL variants must inherit [training] directly (method overrides are rejected) so
+# replay fingerprints remain the only experimental difference between iql and iql_fp.
+[methods.iql]
+epymarl_config = "iql"
+use_fingerprint = false
+
+[methods.iql_fp]
+epymarl_config = "iql"
+use_fingerprint = true
+
+[methods.vdn]
+epymarl_config = "vdn"
+use_fingerprint = false
+
+# VDN reached criterion on 3/3 matched pilot seeds with soft targets and 2/3 with hard.
+[methods.vdn.training_overrides]
+target_update_interval_or_tau = 0.01
+
+[methods.qmix]
+epymarl_config = "qmix"
+use_fingerprint = false
+
+# Pre-production amendment: QMIX pilot diagnostics showed sensitivity to hard target
+# updates (0/3 seeds reached criterion vs 2/3 with soft targets at tau = 0.01).
+[methods.qmix.training_overrides]
+target_update_interval_or_tau = 0.01
+
+# Pilot phase settings and 200k/500k budget decision rule (03-launcher steps 1 & 6).
+[pilot]
+review_env_steps = 200_000 # Review pickup curves, logs, and throughput with evaluation.
+shorter_budget_env_steps = 500_000 # Decide the production budget at this checkpoint.
+budget_env_steps = 500_000
+use_separate_training_seeds = true
+use_separate_evaluation_layout_seeds = true
+# The 500k rule required all 20 pilot runs to pass at both 490k and 500k. Only 16 passed.
+budget_decision = "1M"
+selected_production_budget_env_steps = 1_000_000
+training_seeds = [901, 902, 903, 904, 905]
+# 32 held-out pilot layout seeds, disjoint from production evaluation_layout_seeds.
+evaluation_layout_seeds = [
+    9000, 9001, 9002, 9003, 9004, 9005, 9006, 9007,
+    9008, 9009, 9010, 9011, 9012, 9013, 9014, 9015,
+    9016, 9017, 9018, 9019, 9020, 9021, 9022, 9023,
+    9024, 9025, 9026, 9027, 9028, 9029, 9030, 9031,
+]
+
+# Frozen production phase settings (03-launcher steps 1 & 6).
+[production]
+budget_env_steps = 1_000_000
+training_seeds = [11, 22, 33, 44, 55]
+fallback_training_seeds = [11, 22, 33]
+# 32 held-out production layout seeds, disjoint from pilot evaluation_layout_seeds.
+evaluation_layout_seeds = [
+    1000, 1001, 1002, 1003, 1004, 1005, 1006, 1007,
+    1008, 1009, 1010, 1011, 1012, 1013, 1014, 1015,
+    1016, 1017, 1018, 1019, 1020, 1021, 1022, 1023,
+    1024, 1025, 1026, 1027, 1028, 1029, 1030, 1031,
+]
+
+# Disposable integration phase for plumbing checks independent of the frozen production budget (03-launcher steps 2 & 5).
+[integration]
+budget_env_steps = 10_000
+checkpoint_interval_env_steps = 10_000
+save_model_interval_env_steps = 10_000
+training_seeds = [9901, 9902]
+# Reuses pilot layout seeds so production layouts remain strictly held out.
+evaluation_layout_seeds = [
+    9000, 9001, 9002, 9003, 9004, 9005, 9006, 9007,
+    9008, 9009, 9010, 9011, 9012, 9013, 9014, 9015,
+    9016, 9017, 9018, 9019, 9020, 9021, 9022, 9023,
+    9024, 9025, 9026, 9027, 9028, 9029, 9030, 9031,
+]
+
+[fingerprint]
+# iql_fp is the planned IQL variant. Both features are recorded at collection
+# and replayed with the corresponding observations, including target inputs.
+features = ["training_budget_fraction", "collection_exploration_epsilon"]
+normalization_env_steps = 1_000_000 # Fixed across the pilot and both production budgets.
+evaluation_inputs = "checkpoint_training_stage"
+
+[evaluation]
+greedy = true
+use_shared_held_out_episode_seeds = true
+episodes_per_checkpoint = 32
+checkpoint_interval_env_steps = 10000
+include_untrained_checkpoint = true
+primary_metric = "training_steps_to_reliable_joint_pickup"
+joint_pickup_episode_fraction = 0.75
+consecutive_checkpoints = 2 # Credit the first of two qualifying checkpoints.
+first_pickup_deadlines = [10, 25, 50]
+late_window_checkpoints = 5
+secondary_metrics = [
+    "joint_pickup_rate_by_checkpoint",
+    "normalized_joint_pickup_auc",
+    "fraction_of_seeds_reaching_criterion",
+    "final_first_pickup_rate_by_episode_step",
+    "final_fraction_of_items_collected",
+    "final_full_clear_rate",
+    "maximum_checkpoint_mean_team_return",
+    "training_step_of_maximum_checkpoint_mean_return",
+    "mean_team_return_across_checkpoints",
+    "final_mean_team_return",
+    "maximum_single_episode_team_return",
+    "late_joint_pickup_rate_mean_and_range",
+    "training_wall_time",
+]
+# Take the peak after averaging evaluation episodes and then training seeds at
+# each shared checkpoint. For tied peaks, record the earliest checkpoint.
+# Determine pickups and full clears from food disappearing from the field.
+# Unreached thresholds remain unreached at the common training budget.
+
+[logging]
+evaluation_episode_fields = [
+    "method", "training_seed", "training_env_steps", "evaluation_layout_seed",
+    "episode_length", "initial_food_count", "pickup_steps", "food_remaining",
+    "undiscounted_team_return",
+]

@@ -1,0 +1,12 @@
+# Provisional environment for setup and pilot checks.
+# Both registered LBF variants share all constructor settings except sight.
+[lbf]
+episode_limit = 50
+common_reward = true
+reward_scalarisation = "sum"
+
+[conditions.full]
+gym_id = "lbforaging:Foraging-8x8-2p-2f-coop-v3"
+
+[conditions.reduced]
+gym_id = "lbforaging:Foraging-2s-8x8-2p-2f-coop-v3"
