@@ -1,10 +1,16 @@
 # How quickly do agents learn to cooperate in Level-Based Foraging?
 
-## Research question and hypothesis
+## Research question, hypothesis, and objectives
 
 How many training interactions do **baseline deep Independent Q-Learning (IQL), IQL with replay fingerprints, Value-Decomposition Networks (VDN), and QMIX** need to learn a reliable joint pickup? Once trained, how early in an episode do their agents make that pickup?
 
-Our main hypothesis is that fingerprinted IQL will reach reliable cooperation in fewer training steps than baseline deep IQL. Old experiences can be harder to interpret when teammates have changed their behavior. A fingerprint gives the Q-network clues about how the teammates acted when each experience was recorded. VDN and QMIX give two reference points for what a team can achieve by learning a joint action value. We will measure their ordering empirically.
+**Hypothesis.** In the two-agent, reduced-sight, forced-cooperation LBF task, fingerprinted IQL (IQL+FP) will reach reliable joint pickup in fewer training steps than baseline deep IQL. The primary criterion is at least one joint pickup on at least **24 of 32 held-out layouts at each of two consecutive checkpoints**. We credit the first checkpoint once the second confirms it.
+
+- **O1 — Learning speed.** Measure the training steps each IQL variant requires to reach reliable joint pickup and compare the methods across five matched training seeds.
+- **O2 — Comparison with VDN and QMIX.** Compare the learning speed and final pickup performance of IQL and IQL+FP with those of VDN and QMIX under the same environment configuration and training budget.
+- **O3 — Persistence.** Assess how consistently IQL and IQL+FP maintain the pickup criterion after first reaching it and how much their pickup rates fluctuate near the end of training.
+
+Old experiences can be harder to interpret when teammates have changed their behavior. A fingerprint gives the Q-network clues about how the teammates acted when each experience was recorded. VDN and QMIX give two reference points for what a team can achieve by learning a joint action value.
 
 Foerster et al. tested fingerprints in StarCraft. Papoudakis et al. benchmarked IQL, VDN, and QMIX in LBF and reported maximum and average evaluation returns. Our extension combines a controlled fingerprint comparison with a direct measure of when cooperation emerges in LBF. The course connection is function approximation, temporal-difference learning, and the effects of inputs and network structure on sample efficiency. [Foerster et al.](https://proceedings.mlr.press/v70/foerster17b.html) · [Papoudakis et al., §4.4](https://datasets-benchmarks-proceedings.neurips.cc/paper/2021/file/a8baa56554f96369ab93e4f3bb068c22-Paper-round1.pdf)
 
@@ -45,7 +51,7 @@ Plan for **1,000,000 joint training steps per seed** for all four methods. Run t
 
 At **500,000 steps**, choose a common **500,000-step** budget if every pilot seed for every method records a joint pickup in at least **24 of 32 episodes** at both the **490,000- and 500,000-step checkpoints**. Otherwise, retain the **1,000,000-step** budget. Use the fixed 1,000,000-step denominator for the training-stage fingerprint and specify the shared exploration schedule in absolute training steps for either stopping point. Record the selected budget and freeze the setup before starting the main runs on the matched production seeds.
 
-## What we will record and measure
+## Evaluation measures specified before production
 
 One **training step** is one joint interaction with LBF. Evaluation steps are counted separately. Evaluate the untrained policy, then every **10,000 training steps** through the common final budget. At each checkpoint, run **32 greedy episodes** on the same held-out layout seeds for every method and training seed. Use separate layouts for the pilot.
 
@@ -64,6 +70,18 @@ In this LBF configuration, foods in an episode have equal value, rewards are nor
 
 **Analysis.** Show individual training seeds on the joint-pickup curves and summarize them by method. For the main hypothesis, compare threshold attainment and the difference in normalized area between the two IQL variants on matched seeds. Show VDN and QMIX on the same axes. A second plot of mean return and a small table of peak, average, and final performance will show whether early gains last. A single high checkpoint can reflect evaluation noise. The independent replications are the training seeds. Similar peaks can coexist with different learning speeds, and a stable low success rate is a possible outcome. [Agarwal et al.](https://arxiv.org/abs/2108.13264)
 
+### Post-production analysis amendment · December 7, 2026
+
+We formalized persistence as O3 after the production runs were complete. The original plan already specified the **mean and range of each seed’s pickup rate over the final five checkpoints** (measure 6, steps 960k–1M). These describe late performance. To measure what happened immediately after the agents first met the primary criterion, we added the follow-up analyses below using the saved evaluations.
+
+| Measure added after production | Calculation and interpretation |
+|---|---|
+| **Maintenance after confirmation** | For each seed, count how many of the **next ten checkpoints** meet the same 24/32 cutoff after the first qualifying pair. Exclude the confirming pair. This gives each eligible seed the same 100k-step follow-up. Also report the fraction of all remaining checkpoints meeting the cutoff, starting separately after the first single hit and after the confirming pair, and how many seeds had no later dip after confirmation. |
+| **Time to sustained joint pickup** | Credit the first checkpoint in the first run of **five consecutive** qualifying evaluations. The fifth confirms performance over 40k training steps. This measures the time to a sustained streak anywhere in training. |
+| **Uninterrupted pickup through the budget** | Find the first checkpoint of the final qualifying streak that continues through 1M steps. Require at least two checkpoints in that streak. Its start can be identified only after training ends. |
+
+**Threshold sensitivity.** Apply the two-checkpoint, five-checkpoint and uninterrupted-through-budget rules at every integer cutoff from **24/32 through 32/32**. At each cutoff, also summarize post-crossing follow-up rates and the fraction of the final five checkpoints meeting that cutoff. The original 24/32 two-checkpoint rule is the primary endpoint for the learning-speed hypothesis. Report the full sweep as a sensitivity analysis. Compute each measure per training seed, give eligible seeds equal weight for mean follow-up rates, and report the number contributing. A ten-checkpoint window requires ten later observations. For time-to-criterion medians, rank unreached seeds after observed crossings and report the median as unreached if fewer than three of five seeds qualify.
+
 ## Literature review and report outline
 
 | Reading | Where it earns a citation |
@@ -77,10 +95,10 @@ In this LBF configuration, foods in an episode have equal value, rewards are nor
 | Report section | What to include |
 |---|---|
 | **Abstract · 5** | State the task, four methods, primary measure, principal measured difference, and one limitation. Write last. |
-| **Introduction · 10** | Motivate reliable joint action. State the fingerprint hypothesis, the role of the two reference methods, and the extension to the LBF benchmark. |
+| **Introduction · 10** | Motivate reliable joint action. State the learning-speed hypothesis and the objectives for acquisition, reference-method comparisons, and persistence. |
 | **Background / Related Work · 20** | Connect deep Q-learning, replay nonstationarity and fingerprints, then explain joint value decomposition. Show what the earlier papers actually tested. |
 | **Methods · 30** | Present the independent TD target, fingerprint inputs, VDN sum and QMIX monotonicity constraint. Define the joint-pickup event, threshold, evaluation schedule, seed handling, and controls. |
-| **Results · 20** | Lead with time to reliable cooperation and the seed-level curves. Use within-episode timing, full clears, and return summaries to explain differences, ties, or thresholds that were never reached. |
+| **Results · 20** | Lead with the primary criterion and matched-seed curves. Report the reference methods, within-episode timing, full clears, returns, and planned late stability. Identify post-production persistence analyses when presenting O3. |
 | **Conclusion / Future Work · 5** | Answer the fingerprint question and situate the result against VDN and QMIX. Limit conclusions to the tested task and budget. A second visibility range is a natural follow-up. |
 
 The remaining **10 points** cover format and style. Use the IEEE conference template with consistent notation, readable figures, and author details. [Course marking scheme](</Users/hanigherwi/Downloads/marking scheme - Final Project Reports.pdf>) · [Course syllabus](</Users/hanigherwi/Downloads/Lecture 1.pdf>)
