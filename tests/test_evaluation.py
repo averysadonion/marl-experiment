@@ -694,5 +694,453 @@ class TestRealLauncherEvaluatorSummarizePipeline(unittest.TestCase):
             self.assertGreater(seed_summary["wall_time"]["total_elapsed_seconds"], 0.0)
 
 
+class TestPostProductionMetrics(unittest.TestCase):
+    """04-summary-metrics §5: synthetic edge cases and production integration checks."""
+
+    @staticmethod
+    def _build_series_rows(
+        method: str,
+        seed: int,
+        counts_by_step: dict[int, int],
+        *,
+        full_clear_by_step: dict[int, int] | None = None,
+        n_episodes: int = 32,
+    ) -> list[dict]:
+        rows: list[dict] = []
+        full_clear_by_step = full_clear_by_step or {}
+        for step, pickup_count in sorted(counts_by_step.items()):
+            fc = full_clear_by_step.get(step, 0)
+            rows.extend(
+                _make_synthetic_checkpoint_rows(
+                    method,
+                    seed,
+                    step,
+                    pickup_count,
+                    n_episodes=n_episodes,
+                    full_clears=fc,
+                )
+            )
+        return rows
+
+    def test_exact_threshold_equality_and_step_zero_credit_and_zero_rate(self):
+        # Step 0 qualifies at cutoff 24 (not 25); 0..40k is a 5-streak at 24, then 50k..60k drop to 23.
+        # At 25: never hit. At 24: step-0 credit for hit/pair/five; after_first_pair has 3 hits out of 5?
+        # Let's make 0..40k = 24, 50k = 23, 60k = 23 so after_first_pair has hits=3/5, and another seed has 0.0 rate.
+        counts_s11 = {
+            0: 24,
+            10_000: 24,
+            20_000: 24,
+            30_000: 24,
+            40_000: 24,
+            50_000: 23,
+            60_000: 23,
+        }
+        # Seed 22 hits 24 at step 0 and 10k, then 0 pickups for 20k..60k -> genuine 0.0 after_first_pair_fraction.
+        counts_s22 = {
+            0: 24,
+            10_000: 24,
+            20_000: 0,
+            30_000: 0,
+            40_000: 0,
+            50_000: 0,
+            60_000: 0,
+        }
+        rows = self._build_series_rows("iql", 11, counts_s11) + self._build_series_rows(
+            "iql", 22, counts_s22
+        )
+        summary = summarize_rows(rows, checkpoint_interval=10_000, budget_env_steps=60_000)
+        pp = summary["post_production"]
+        self.assertTrue(pp["metadata"]["threshold_sweep_applicable"])
+
+        st = {(r["method"], r["training_seed"], r["cutoff_numerator"]): r for r in pp["seed_thresholds"]}
+        s11_24 = st[("iql", 11, 24)]
+        self.assertEqual(s11_24["first_hit_step"], 0)
+        self.assertEqual(s11_24["first_pair_step"], 0)
+        self.assertEqual(s11_24["first_pair_confirmation_step"], 10_000)
+        self.assertEqual(s11_24["first_five_step"], 0)
+        self.assertEqual(s11_24["first_five_confirmation_step"], 40_000)
+        self.assertIsNone(s11_24["uninterrupted_start_step"])
+        self.assertEqual(s11_24["uninterrupted_status"], "unreached_by_budget")
+        # Strictly after 10k through 60k -> [20k, 30k, 40k, 50k, 60k] -> 3 hits / 5.
+        self.assertEqual(s11_24["after_first_pair_hits"], 3)
+        self.assertEqual(s11_24["after_first_pair_denominator"], 5)
+        self.assertAlmostEqual(s11_24["after_first_pair_fraction"], 0.6)
+        self.assertFalse(s11_24["no_later_dip"])
+
+        # Cutoff 25 must NOT qualify on 24/32.
+        s11_25 = st[("iql", 11, 25)]
+        self.assertIsNone(s11_25["first_hit_step"])
+        self.assertEqual(s11_25["first_hit_status"], "unreached_by_budget")
+
+        # Seed 22 preserves genuine 0.0 follow-up rate (not null).
+        s22_24 = st[("iql", 22, 24)]
+        self.assertEqual(s22_24["first_pair_step"], 0)
+        self.assertEqual(s22_24["after_first_pair_hits"], 0)
+        self.assertEqual(s22_24["after_first_pair_denominator"], 5)
+        self.assertEqual(s22_24["after_first_pair_fraction"], 0.0)
+        self.assertTrue(s22_24["after_first_pair_eligible"])
+
+    def test_gap_and_duplicate_layout_break_streaks(self):
+        # Missing 20k breaks 10k-20k-30k; duplicate layout at 40k invalidates 40k and breaks 30k-40k-50k.
+        counts = {
+            0: 0,
+            10_000: 24,
+            # 20_000 omitted (gap)
+            30_000: 24,
+            50_000: 24,
+            60_000: 24,
+        }
+        rows = self._build_series_rows("iql", 11, counts)
+        # Add 32 rows at 40k, but with a duplicate evaluation_layout_seed (1000 repeated -> only 31 unique).
+        dup_rows = _make_synthetic_checkpoint_rows("iql", 11, 40_000, 24)
+        dup_rows[-1]["evaluation_layout_seed"] = dup_rows[0]["evaluation_layout_seed"]
+        rows.extend(dup_rows)
+
+        summary = summarize_rows(rows, checkpoint_interval=10_000, budget_env_steps=60_000)
+        st = {(r["method"], r["training_seed"], r["cutoff_numerator"]): r for r in summary["post_production"]["seed_thresholds"]}
+        rec = st[("iql", 11, 24)]
+        # Earliest valid pair is 50k-60k (both 20k gap and 40k duplicate broke earlier pairs).
+        self.assertEqual(rec["first_hit_step"], 10_000)
+        self.assertEqual(rec["first_pair_step"], 50_000)
+        self.assertEqual(rec["first_pair_confirmation_step"], 60_000)
+        # Uninterrupted starts at 50k (broken at invalid 40k).
+        self.assertEqual(rec["uninterrupted_start_step"], 50_000)
+        self.assertEqual(rec["uninterrupted_streak_length"], 2)
+        # First five unobserved on an incomplete run -> incomplete_coverage (not unreached_by_budget).
+        self.assertIsNone(rec["first_five_step"])
+        self.assertEqual(rec["first_five_status"], "incomplete_coverage")
+
+    def test_dip_then_recovery_and_lone_final_hit(self):
+        # Seed 11: pair at 10k-20k (confirmed 20k), dip at 30k, recovery at 40k-50k (uninterrupted 40k).
+        counts_s11 = {0: 0, 10_000: 24, 20_000: 24, 30_000: 20, 40_000: 24, 50_000: 24}
+        # Seed 22: lone hit at budget 50k -> does NOT qualify for uninterrupted; 0 follow-up checkpoints after first hit.
+        counts_s22 = {0: 0, 10_000: 0, 20_000: 0, 30_000: 0, 40_000: 23, 50_000: 24}
+        rows = self._build_series_rows("iql", 11, counts_s11) + self._build_series_rows(
+            "iql", 22, counts_s22
+        )
+        summary = summarize_rows(rows, checkpoint_interval=10_000, budget_env_steps=50_000)
+        st = {(r["method"], r["training_seed"], r["cutoff_numerator"]): r for r in summary["post_production"]["seed_thresholds"]}
+
+        s11 = st[("iql", 11, 24)]
+        self.assertEqual(s11["first_pair_step"], 10_000)
+        self.assertEqual(s11["first_pair_confirmation_step"], 20_000)
+        self.assertEqual(s11["uninterrupted_start_step"], 40_000)
+        # Strictly after 20k -> [30k (miss), 40k (hit), 50k (hit)] -> 2/3.
+        self.assertEqual(s11["after_first_pair_hits"], 2)
+        self.assertEqual(s11["after_first_pair_denominator"], 3)
+        self.assertAlmostEqual(s11["after_first_pair_fraction"], 2 / 3)
+        self.assertFalse(s11["no_later_dip"])
+        # Final five [10k..50k]: 4 hits / 5.
+        self.assertEqual(s11["final_five_hits"], 4)
+        self.assertEqual(s11["final_five_denominator"], 5)
+        self.assertAlmostEqual(s11["final_five_fraction"], 0.8)
+
+        s22 = st[("iql", 22, 24)]
+        self.assertEqual(s22["first_hit_step"], 50_000)
+        self.assertIsNone(s22["uninterrupted_start_step"])
+        self.assertEqual(s22["uninterrupted_status"], "unreached_by_budget")
+        self.assertEqual(s22["uninterrupted_unavailable_reason"], "lone_final_hit_at_budget")
+        # Zero later checkpoints after first hit at budget.
+        self.assertEqual(s22["after_first_hit_denominator"], 0)
+        self.assertEqual(s22["after_first_hit_expected_checkpoints"], 0)
+        self.assertIsNone(s22["after_first_hit_fraction"])
+        self.assertFalse(s22["after_first_hit_eligible"])
+
+    def test_missing_budget_never_substitutes_earlier_checkpoint(self):
+        # Complete checkpoints 0..50k, but NO budget supplied (neither manifest nor budget_env_steps).
+        counts = {0: 24, 10_000: 24, 20_000: 24, 30_000: 24, 40_000: 24, 50_000: 24}
+        rows = self._build_series_rows("iql", 11, counts)
+        summary = summarize_rows(rows, checkpoint_interval=10_000, budget_env_steps=None)
+        pp = summary["post_production"]
+        st = {(r["method"], r["training_seed"], r["cutoff_numerator"]): r for r in pp["seed_thresholds"]}
+        rec = st[("iql", 11, 24)]
+        self.assertIsNone(rec["budget_env_steps"])
+        self.assertIsNone(rec["uninterrupted_start_step"])
+        self.assertEqual(rec["uninterrupted_status"], "incomplete_coverage")
+        self.assertEqual(rec["uninterrupted_unavailable_reason"], "missing_budget")
+        self.assertFalse(rec["final_five_eligible"])
+        self.assertFalse(rec["after_first_pair_eligible"])
+        self.assertFalse(rec["next_ten_eligible"])
+        self.assertEqual(
+            pp["late_pickup_summary"]["methods"]["iql"]["contributing_seeds"], 0
+        )
+        self.assertFalse(
+            pp["reliable_full_clear"]["methods"]["iql"]["seeds"]["11"]["final_budget_complete"]
+        )
+
+        # Also when budget IS configured (60k) but 60k checkpoint itself is missing -> never substitute 50k.
+        summary_mb = summarize_rows(rows, checkpoint_interval=10_000, budget_env_steps=60_000)
+        st_mb = {(r["method"], r["training_seed"], r["cutoff_numerator"]): r for r in summary_mb["post_production"]["seed_thresholds"]}
+        rec_mb = st_mb[("iql", 11, 24)]
+        self.assertIsNone(rec_mb["uninterrupted_start_step"])
+        self.assertEqual(rec_mb["uninterrupted_status"], "incomplete_coverage")
+        self.assertEqual(
+            rec_mb["uninterrupted_unavailable_reason"],
+            "missing_or_incomplete_budget_checkpoint",
+        )
+        self.assertFalse(rec_mb["final_five_eligible"])
+
+    def test_next_ten_window_300k_confirmation_and_short_tail_and_unequal_followup(self):
+        # Seed 11: pair at 290k-300k (confirmed at 300k) on budget 450k -> next 10 must be 310k..400k inclusive!
+        # Put 8 hits in 310k..400k and 0 hits in 410k..450k to verify exact window boundaries.
+        counts_s11 = {s: 0 for s in range(0, 460_000, 10_000)}
+        counts_s11[290_000] = 24
+        counts_s11[300_000] = 24
+        for s in range(310_000, 390_000, 10_000):  # 310k..380k = 8 hits
+            counts_s11[s] = 24
+        # 390k, 400k = 0; 410k..450k = 24 (outside next_ten, inside after_first_pair!)
+        for s in range(410_000, 460_000, 10_000):  # 5 hits
+            counts_s11[s] = 24
+
+        # Seed 22: pair confirmed at 400k -> only 5 checkpoints remain within 450k (< 10 -> ineligible for next_ten),
+        # while after_first_pair has 5/5 = 1.0 (unequal follow-up length vs seed 11's 13/15).
+        counts_s22 = {s: 0 for s in range(0, 460_000, 10_000)}
+        for s in range(390_000, 460_000, 10_000):
+            counts_s22[s] = 24
+
+        rows = self._build_series_rows("iql", 11, counts_s11) + self._build_series_rows(
+            "iql", 22, counts_s22
+        )
+        summary = summarize_rows(rows, checkpoint_interval=10_000, budget_env_steps=450_000)
+        pp = summary["post_production"]
+        st = {(r["method"], r["training_seed"], r["cutoff_numerator"]): r for r in pp["seed_thresholds"]}
+        mt = {(r["method"], r["cutoff_numerator"]): r for r in pp["method_thresholds"]}
+
+        s11 = st[("iql", 11, 24)]
+        self.assertEqual(s11["first_pair_confirmation_step"], 300_000)
+        self.assertTrue(s11["next_ten_eligible"])
+        self.assertEqual(s11["next_ten_window_start_step"], 310_000)
+        self.assertEqual(s11["next_ten_window_end_step"], 400_000)
+        self.assertEqual(s11["next_ten_hits"], 8)
+        self.assertAlmostEqual(s11["next_ten_fraction"], 0.8)
+        # after_first_pair: 310k..450k (15 checkpoints), 8 + 5 = 13 hits.
+        self.assertEqual(s11["after_first_pair_hits"], 13)
+        self.assertEqual(s11["after_first_pair_denominator"], 15)
+
+        s22 = st[("iql", 22, 24)]
+        self.assertEqual(s22["first_pair_confirmation_step"], 400_000)
+        self.assertFalse(s22["next_ten_eligible"])
+        self.assertIsNone(s22["next_ten_fraction"])
+        self.assertEqual(
+            s22["next_ten_unavailable_reason"], "fewer_than_10_checkpoints_within_budget"
+        )
+        self.assertEqual(s22["after_first_pair_hits"], 5)
+        self.assertEqual(s22["after_first_pair_denominator"], 5)
+        self.assertTrue(s22["no_later_dip"])
+
+        # Equal-seed weight for unequal follow-up lengths: mean(13/15, 5/5) != 18/20!
+        m24 = mt[("iql", 24)]
+        self.assertEqual(m24["after_first_pair_eligible_seeds"], 2)
+        self.assertAlmostEqual(
+            m24["after_first_pair_mean_fraction"], (13 / 15 + 1.0) / 2.0, places=9
+        )
+        self.assertEqual(m24["next_ten_eligible_seeds"], 1)
+        self.assertAlmostEqual(m24["next_ten_mean_fraction"], 0.8)
+        self.assertEqual(m24["no_later_dip_seeds"], 1)
+        self.assertEqual(m24["later_dip_seeds"], 1)
+        self.assertEqual(m24["no_later_dip_eligible_seeds"], 2)
+
+    def test_censoring_missing_seed_pairs_reversals_and_single_method_and_layout_applicability(self):
+        # 5 seeds for iql (11..55): 2 reach cutoff 32 first_pair (null median); 4 seeds for iql_fp (11,22,33,66) -> missing pairs!
+        steps = [0, 10_000, 20_000, 30_000, 40_000, 50_000]
+        rows = []
+        # IQL:
+        # 11: pair at 10k, dip at 30k, uninterrupted at 40k (pair=10k, unint=40k)
+        # 22: pair at 30k, uninterrupted at 30k (pair=30k, unint=30k)
+        # 33: pair at 20k, uninterrupted at 20k (pair=20k, unint=20k)
+        # 44, 55: never reach 32
+        iql_32 = {
+            11: {0: 0, 10_000: 32, 20_000: 32, 30_000: 20, 40_000: 32, 50_000: 32},
+            22: {0: 0, 10_000: 0, 20_000: 0, 30_000: 32, 40_000: 32, 50_000: 32},
+            33: {0: 0, 10_000: 0, 20_000: 32, 30_000: 32, 40_000: 32, 50_000: 32},
+            44: {s: 0 for s in steps},
+            55: {s: 0 for s in steps},
+        }
+        # Re-adjust so ONLY 2 of 5 IQL seeds reach 32 first_pair (11 and 22), while all 3 (11,22,33) reach 24!
+        iql_32[33] = {0: 0, 10_000: 0, 20_000: 24, 30_000: 24, 40_000: 24, 50_000: 24}
+
+        # IQL-FP:
+        # 11: pair at 20k, uninterrupted at 20k -> reversal: IQL earlier pair (10k<20k), FP earlier uninterrupted (20k<40k)!
+        # 22: pair at 10k, dip at 30k, uninterrupted at 40k -> opposite reversal: FP earlier pair (10k<30k), IQL earlier unint (30k<40k)!
+        # 33: pair at 20k, uninterrupted at 20k at cutoff 24 (tie on both!)
+        # 66: unmatched FP-only seed
+        fp_data = {
+            11: {0: 0, 10_000: 0, 20_000: 32, 30_000: 32, 40_000: 32, 50_000: 32},
+            22: {0: 0, 10_000: 32, 20_000: 32, 30_000: 20, 40_000: 32, 50_000: 32},
+            33: {0: 0, 10_000: 0, 20_000: 24, 30_000: 24, 40_000: 24, 50_000: 24},
+            66: {s: 0 for s in steps},
+        }
+        for seed, cdict in iql_32.items():
+            rows.extend(self._build_series_rows("iql", seed, cdict))
+        for seed, cdict in fp_data.items():
+            rows.extend(self._build_series_rows("iql_fp", seed, cdict))
+
+        summary = summarize_rows(rows, checkpoint_interval=10_000, budget_env_steps=50_000)
+        pp = summary["post_production"]
+        mt = {(r["method"], r["cutoff_numerator"]): r for r in pp["method_thresholds"]}
+        pt = {(r["cutoff_numerator"], r["event"]): r for r in pp["paired_thresholds"]}
+        pr = {r["cutoff_numerator"]: r for r in pp["paired_reversals"]}
+
+        # 2 of 5 IQL seeds qualify at cutoff 32 -> null censored median.
+        self.assertEqual(mt[("iql", 32)]["first_pair_reached_seeds"], 2)
+        self.assertIsNone(mt[("iql", 32)]["first_pair_median_step"])
+        self.assertEqual(
+            mt[("iql", 32)]["first_pair_median_unavailable_reason"],
+            "fewer_than_half_reached",
+        )
+
+        # Missing seed pairs (44, 55 only in iql; 66 only in iql_fp) counted in missing_or_incomplete_count.
+        p24 = pt[(24, "first_pair")]
+        self.assertEqual(p24["matched_seeds"], [11, 22, 33])
+        self.assertEqual(p24["unmatched_iql_only_seeds"], [44, 55])
+        self.assertEqual(p24["unmatched_iql_fp_only_seeds"], [66])
+        self.assertEqual(p24["missing_or_incomplete_count"], 3)
+        self.assertEqual(p24["doubly_observed_pairs"], 3)
+        self.assertEqual(p24["iql_earlier_count"], 1)  # seed 11
+        self.assertEqual(p24["iql_fp_earlier_count"], 1)  # seed 22
+        self.assertEqual(p24["tied_count"], 1)  # seed 33
+
+        # Reversals at cutoff 24: 1 IQL-pair/FP-unint (seed 11), 1 FP-pair/IQL-unint (seed 22), 1 tied (seed 33).
+        rev24 = pr[24]
+        self.assertEqual(rev24["all_four_observed_seeds"], 3)
+        self.assertEqual(rev24["iql_earlier_first_pair_fp_earlier_uninterrupted_count"], 1)
+        self.assertEqual(rev24["iql_fp_earlier_first_pair_iql_earlier_uninterrupted_count"], 1)
+        self.assertEqual(rev24["tied_on_at_least_one_count"], 1)
+
+        # Single-method input works cleanly.
+        single = summarize_rows(
+            self._build_series_rows("qmix", 11, iql_32[11]),
+            checkpoint_interval=10_000,
+            budget_env_steps=50_000,
+        )
+        self.assertEqual(
+            {r["method"] for r in single["post_production"]["method_thresholds"]},
+            {"qmix"},
+        )
+
+        # Non-32 layout size marks 24-32 sweep inapplicable.
+        non32 = summarize_rows(
+            self._build_series_rows("iql", 11, {0: 8, 10_000: 10}, n_episodes=16),
+            episodes_per_checkpoint=16,
+            checkpoint_interval=10_000,
+            budget_env_steps=10_000,
+        )
+        self.assertFalse(non32["post_production"]["metadata"]["threshold_sweep_applicable"])
+        self.assertEqual(non32["post_production"]["seed_thresholds"], [])
+        self.assertEqual(non32["post_production"]["method_thresholds"], [])
+        self.assertEqual(non32["post_production"]["paired_thresholds"], [])
+
+    def test_early_auc_reliable_full_clear_and_scripted_policy_diagnostic(self):
+        # Steps 0..40k, early window 0..20k with rates [0.0, 0.5, 1.0] -> AUC = 0.5.
+        counts = {0: 0, 10_000: 16, 20_000: 32, 30_000: 32, 40_000: 32}
+        fc = {0: 0, 10_000: 0, 20_000: 24, 30_000: 24, 40_000: 30}
+        rows = self._build_series_rows("iql", 11, counts, full_clear_by_step=fc)
+        scripted = {
+            "episode_data": {
+                "random": [
+                    {"pickup_steps": [], "food_spawned": 2, "food_remaining": 2},
+                    {"pickup_steps": [8], "food_spawned": 2, "food_remaining": 1},
+                ],
+                "heuristic": [
+                    {"pickup_steps": [5, 12], "food_spawned": 2, "food_remaining": 0},
+                    {"pickup_steps": [11, 20], "food_spawned": 2, "food_remaining": 0},
+                ],
+            }
+        }
+        summary = summarize_rows(
+            rows,
+            checkpoint_interval=10_000,
+            budget_env_steps=40_000,
+            early_auc_end_env_steps=20_000,
+            scripted_policy_data=scripted,
+            scripted_policy_source="synthetic.json",
+        )
+        pp = summary["post_production"]
+        self.assertAlmostEqual(
+            pp["early_pickup_auc"]["methods"]["iql"]["mean_early_pickup_auc"], 0.5
+        )
+        rfc = pp["reliable_full_clear"]["methods"]["iql"]
+        self.assertEqual(rfc["median_steps_to_reliable_full_clear"], 20_000)
+        self.assertEqual(rfc["final_budget_counts"]["pickup_numerator"], 32)
+        self.assertEqual(rfc["final_budget_counts"]["full_clear_numerator"], 30)
+        self.assertEqual(rfc["final_budget_counts"]["episode_denominator"], 32)
+
+        sp = pp["scripted_policy_diagnostic"]
+        self.assertTrue(sp["included"])
+        self.assertEqual(sp["policies"]["random"]["episodes"], 2)
+        self.assertEqual(sp["policies"]["random"]["pickup_episodes"], 1)
+        self.assertEqual(sp["policies"]["random"]["two_pickup_episodes"], 0)
+        self.assertEqual(sp["policies"]["random"]["full_clear_episodes"], 0)
+        self.assertEqual(sp["policies"]["random"]["first_pickup_by_step_10_episodes"], 1)
+        self.assertEqual(sp["policies"]["heuristic"]["two_pickup_episodes"], 2)
+        self.assertEqual(sp["policies"]["heuristic"]["full_clear_episodes"], 2)
+        self.assertEqual(sp["policies"]["heuristic"]["first_pickup_by_step_10_episodes"], 1)
+
+    @unittest.skipUnless(
+        (REPO_ROOT / "runs" / "production" / "summary.json").is_file(),
+        "Saved production runs not present.",
+    )
+    def test_production_acceptance_table_and_frozen_compatibility(self):
+        """04-summary-metrics §5.1 & §5.3: frozen parity + exact production acceptance table."""
+        frozen = json.loads(
+            (REPO_ROOT / "runs" / "production" / "summary.json").read_text(encoding="utf-8")
+        )
+        fresh = summarize_directory(REPO_ROOT / "runs" / "production")
+
+        # Compare via JSON round-trip so dict int/str keys match frozen JSON identically.
+        fresh_json = json.loads(json.dumps(fresh))
+        for key in frozen:
+            self.assertEqual(fresh_json[key], frozen[key], f"Pre-existing key {key!r} drifted")
+
+        pp = fresh["post_production"]
+        mt = {(r["method"], r["cutoff_numerator"]): r for r in pp["method_thresholds"]}
+        pt = {(r["cutoff_numerator"], r["event"]): r for r in pp["paired_thresholds"]}
+
+        # 24/32 medians & next-ten follow-up.
+        self.assertEqual(mt[("iql", 24)]["first_pair_median_step"], 320_000)
+        self.assertEqual(mt[("iql_fp", 24)]["first_pair_median_step"], 300_000)
+        self.assertEqual(mt[("iql", 24)]["first_five_median_step"], 340_000)
+        self.assertEqual(mt[("iql_fp", 24)]["first_five_median_step"], 300_000)
+        self.assertEqual(pt[(24, "first_five")]["median_paired_diff_fp_minus_iql"], 0)
+        self.assertEqual(mt[("iql", 24)]["uninterrupted_median_step"], 360_000)
+        self.assertEqual(mt[("iql_fp", 24)]["uninterrupted_median_step"], 360_000)
+        self.assertAlmostEqual(mt[("iql", 24)]["next_ten_mean_fraction"], 0.96, places=6)
+        self.assertAlmostEqual(mt[("iql_fp", 24)]["next_ten_mean_fraction"], 0.80, places=6)
+        self.assertEqual(mt[("iql", 24)]["next_ten_eligible_seeds"], 5)
+        self.assertEqual(mt[("iql_fp", 24)]["next_ten_eligible_seeds"], 5)
+
+        # 29/32 medians.
+        self.assertEqual(mt[("iql", 29)]["first_pair_median_step"], 420_000)
+        self.assertEqual(mt[("iql", 29)]["first_five_median_step"], 470_000)
+        self.assertEqual(mt[("iql", 29)]["uninterrupted_median_step"], 740_000)
+        self.assertEqual(mt[("iql_fp", 29)]["first_pair_median_step"], 450_000)
+        self.assertEqual(mt[("iql_fp", 29)]["first_five_median_step"], 590_000)
+        self.assertEqual(mt[("iql_fp", 29)]["uninterrupted_median_step"], 620_000)
+
+        # 32/32 first five: 2/5 reached, both medians null.
+        self.assertEqual(mt[("iql", 32)]["first_five_reached_seeds"], 2)
+        self.assertEqual(mt[("iql", 32)]["total_seeds"], 5)
+        self.assertIsNone(mt[("iql", 32)]["first_five_median_step"])
+        self.assertEqual(mt[("iql_fp", 32)]["first_five_reached_seeds"], 2)
+        self.assertEqual(mt[("iql_fp", 32)]["total_seeds"], 5)
+        self.assertIsNone(mt[("iql_fp", 32)]["first_five_median_step"])
+
+        # Reliable full clear & exact final-budget counts.
+        rfc = pp["reliable_full_clear"]["methods"]
+        self.assertEqual(rfc["iql"]["median_steps_to_reliable_full_clear"], 450_000)
+        self.assertEqual(rfc["iql_fp"]["median_steps_to_reliable_full_clear"], 590_000)
+        self.assertEqual(rfc["iql"]["final_budget_counts"]["pickup_numerator"], 156)
+        self.assertEqual(rfc["iql"]["final_budget_counts"]["full_clear_numerator"], 148)
+        self.assertEqual(rfc["iql"]["final_budget_counts"]["episode_denominator"], 160)
+        self.assertEqual(rfc["iql_fp"]["final_budget_counts"]["pickup_numerator"], 154)
+        self.assertEqual(rfc["iql_fp"]["final_budget_counts"]["full_clear_numerator"], 151)
+        self.assertEqual(rfc["iql_fp"]["final_budget_counts"]["episode_denominator"], 160)
+
+        # Early normalized AUC (0..200k).
+        eauc = pp["early_pickup_auc"]["methods"]
+        self.assertAlmostEqual(eauc["iql"]["mean_early_pickup_auc"], 0.1444, places=4)
+        self.assertAlmostEqual(eauc["iql_fp"]["mean_early_pickup_auc"], 0.1344, places=4)
+
+
 if __name__ == "__main__":
     unittest.main()
